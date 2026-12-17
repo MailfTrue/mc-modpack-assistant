@@ -17,7 +17,7 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 
-/** Инвентарь игрока для ИИ (по запросу brain). Вызывать в серверном потоке. */
+/** Инвентарь игрока для ИИ. Вызывать в серверном потоке. */
 public final class InventoryExport {
 	private static final String[] ARMOR = {"feet", "legs", "chest", "head"};
 

@@ -12,6 +12,15 @@ repositories {
 		url = 'https://modmaven.dev/'
 		content { includeGroup 'appeng' }
 	}
+	mavenCentral()
+}
+
+// Библиотеки, которые едут внутри jar мода (jar-in-jar): Fabric Loader сам дедуплицирует их
+// с одноимёнными библиотеками других модов. Всё, что сюда попадает, включается вместе
+// с транзитивными зависимостями (см. afterEvaluate ниже).
+configurations {
+	bundled
+	implementation.extendsFrom bundled
 }
 
 base {
@@ -25,8 +34,20 @@ dependencies {
 	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
 	modCompileOnly("appeng:appliedenergistics2-fabric:${project.ae2_version}") { transitive = false }
 
+	// Anthropic Java SDK: прямые вызовы Claude API из мода (без Python-сервиса).
+	bundled("com.anthropic:anthropic-java:${project.anthropic_sdk_version}") {
+		// Логгер уже есть в Minecraft; второй экземпляр на classpath ломает slf4j.
+		exclude group: 'org.slf4j'
+	}
+
 	testImplementation "org.junit.jupiter:junit-jupiter:5.12.2"
 	testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+}
+
+afterEvaluate {
+	configurations.bundled.resolvedConfiguration.resolvedArtifacts.each { artifact ->
+		dependencies.add('include', artifact.moduleVersion.id.toString())
+	}
 }
 
 processResources {

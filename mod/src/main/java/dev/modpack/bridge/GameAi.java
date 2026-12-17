@@ -5,10 +5,17 @@ import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import dev.modpack.bridge.game.GameQuestions;
+import dev.modpack.bridge.knowledge.KnowledgeIndex;
+import dev.modpack.bridge.knowledge.LiveFormat;
+import dev.modpack.bridge.llm.Assistant;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Executor;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
@@ -22,34 +29,43 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-/** /ai в игре: вопрос с контекстом игрока → brain → ответ всем в чат. Всё, кроме сети, — в серверном потоке. */
+/** /ai в игре: вопрос с контекстом игрока → LLM (в рабочем потоке) → ответ всем в чат (в серверном). */
 public final class GameAi {
+	private static final Logger LOG = LoggerFactory.getLogger("modpack-bridge/game");
 	private static final int MAX_QUESTION = 500;
 	private static final int MAX_NBT = 400;
+	private static final int MAX_STORED_ANSWERS = 200;
+	private static final long ME_BLOCK_TTL_MS = 15 * 60 * 1000;
 
-	private final BridgeClient client;
+	/** null — ИИ не настроен. */
+	private final GameQuestions questions;
+	private final Executor worker;
+	private final KnowledgeIndex knowledge;
 	private MinecraftServer server;
-	/** id вопроса → UUID игрока (null — консоль). Только серверный поток. */
-	private final Map<String, UUID> pending = new HashMap<>();
+	/** Игроки, чей вопрос ещё обрабатывается (null — консоль). Только серверный поток. */
+	private final Set<UUID> pending = new HashSet<>();
+	private boolean consolePending;
 	/** Вопросы в ожидании ответа и последние ответы — для книги «открыть ответ». Серверный поток. */
-	private final Map<String, String> questions = new HashMap<>();
+	private final Map<String, String> questionTexts = new HashMap<>();
 	private final Map<String, String[]> answers = new LinkedHashMap<>(16, 0.75f, false) {
 		@Override
 		protected boolean removeEldestEntry(Map.Entry<String, String[]> eldest) {
 			return size() > MAX_STORED_ANSWERS;
 		}
 	};
-	private static final int MAX_STORED_ANSWERS = 200;
 	/** Последний ME-блок, на который игрок смотрел при /ai: так ИИ находит «эту» ME-сеть. Только серверный поток. */
 	private final Map<UUID, SeenBlock> meBlocks = new HashMap<>();
-	private static final long ME_BLOCK_TTL_MS = 15 * 60 * 1000;
 
 	private record SeenBlock(GlobalPos pos, long at) {
 	}
 
-	public GameAi(BridgeClient client) {
-		this.client = client;
+	public GameAi(GameQuestions questions, Executor worker, KnowledgeIndex knowledge) {
+		this.questions = questions;
+		this.worker = worker;
+		this.knowledge = knowledge;
 	}
 
 	public void setServer(MinecraftServer server) {
@@ -74,43 +90,63 @@ public final class GameAi {
 		if (question.length() > MAX_QUESTION) {
 			question = question.substring(0, MAX_QUESTION);
 		}
-		if (!client.isConnected()) {
-			source.sendFailure(GameText.aiNotice("ИИ сейчас недоступен (brain не подключён)."));
+		if (questions == null) {
+			source.sendFailure(GameText.aiNotice("ИИ не настроен: добавь ключ API в config/modpack-bridge.json (llm.apiKey)."));
 			return 0;
 		}
 		UUID uuid = player != null ? player.getUUID() : null;
-		if (pending.containsValue(uuid)) {
+		if (uuid != null ? pending.contains(uuid) : consolePending) {
 			source.sendFailure(GameText.aiNotice("Подожди, я ещё думаю над прошлым вопросом."));
 			return 0;
 		}
 		String name = player != null ? player.getGameProfile().getName() : "Console";
 		// Короткий id: он попадает в команду /ai re <id> из кнопки «уточнить».
 		String id = UUID.randomUUID().toString().substring(0, 8);
-		pending.put(id, uuid);
-		questions.put(id, question);
+		if (uuid != null) {
+			pending.add(uuid);
+		} else {
+			consolePending = true;
+		}
+		questionTexts.put(id, question);
+
+		JsonObject context = null;
+		JsonObject inventory = null;
 		if (player != null) {
 			rememberMeBlock(player);
-		}
-
-		JsonObject json = new JsonObject();
-		json.addProperty("type", "ai_question");
-		json.addProperty("id", id);
-		json.addProperty("player", name);
-		if (uuid != null) {
-			json.addProperty("uuid", uuid.toString());
 			try {
-				json.add("context", context(player));
+				context = context(player);
 			} catch (Exception | LinkageError e) {
 				// контекст — бонус; вопрос уйдёт и без него
 			}
+			try {
+				// Инвентарь прикладываем к каждому вопросу: мгновенный запрос, ИИ не тратит на него ход.
+				inventory = InventoryExport.of(player);
+			} catch (Exception | LinkageError e) {
+				LOG.warn("игра: не удалось получить инвентарь {}: {}", name, e.toString());
+			}
 		}
-		json.addProperty("question", question);
-		if (continueId != null) {
-			json.addProperty("continue", continueId);
-		}
-		client.send(json);
+		GameQuestions.Request request = new GameQuestions.Request(id, name,
+				uuid != null ? uuid.toString() : name, question, context, continueId);
+		JsonObject inventoryData = inventory;
+		MinecraftServer s = source.getServer();
+		worker.execute(() -> {
+			String inventoryText = "";
+			if (inventoryData != null) {
+				try {
+					inventoryText = LiveFormat.formatInventory(inventoryData, knowledge.names(LiveFormat.inventoryIds(inventoryData)));
+				} catch (RuntimeException e) {
+					LOG.warn("игра: не удалось отформатировать инвентарь: {}", e.toString());
+				}
+			}
+			try {
+				questions.handle(request, inventoryText, text -> s.execute(() -> onAnswer(id, uuid, text)));
+			} catch (RuntimeException e) {
+				LOG.error("игра: ошибка обработки вопроса", e);
+				s.execute(() -> onAnswer(id, uuid, Assistant.ERROR_TEXT));
+			}
+		});
 
-		source.getServer().getPlayerList().broadcastSystemMessage(GameText.question(name, question), false);
+		s.getPlayerList().broadcastSystemMessage(GameText.question(name, question), false);
 		return 1;
 	}
 
@@ -147,26 +183,17 @@ public final class GameAi {
 		}
 	}
 
-	/** Ответ от brain (вызывается в серверном потоке). */
-	public void onAnswer(JsonObject message) {
-		String id = message.has("id") ? message.get("id").getAsString() : "";
-		if (pending.remove(id) == null && !id.isEmpty()) {
-			questions.remove(id);
-			return; // устаревший ответ (например, после переподключения)
+	/** Ответ готов (серверный поток). */
+	private void onAnswer(String id, UUID uuid, String text) {
+		if (uuid != null) {
+			pending.remove(uuid);
+		} else {
+			consolePending = false;
 		}
-		String text = message.has("text") ? message.get("text").getAsString() : "";
-		answers.put(id, new String[] {questions.remove(id), text});
-		server.getPlayerList().broadcastSystemMessage(GameText.answer(text, id), false);
-	}
-
-	/** Соединение с brain пропало — ответов на висящие вопросы не будет (серверный поток). */
-	public void onConnectionLost() {
-		if (pending.isEmpty() || server == null) {
-			return;
+		answers.put(id, new String[] {questionTexts.remove(id), text});
+		if (server != null) {
+			server.getPlayerList().broadcastSystemMessage(GameText.answer(text, id), false);
 		}
-		pending.clear();
-		questions.clear();
-		server.getPlayerList().broadcastSystemMessage(GameText.aiNotice("Связь с ИИ пропала, спроси ещё раз чуть позже."), false);
 	}
 
 	private static JsonObject context(ServerPlayer player) {

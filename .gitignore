@@ -18,3 +18,6 @@ brain/eval/reports/
 
 # Адрес сервера для деплоя — локальный
 deploy/deploy.env
+
+# Логи тестового сервера
+mod/logs/
