@@ -47,7 +47,7 @@ public final class KnowledgeTools {
 				LlmTool.Schema.object().string("query", "часть названия или id").build(),
 				input -> knowledge.mods(LlmTool.string(input, "query"))));
 		tools.add(LlmTool.of("search_quests",
-				"Поиск по квестам сборки (книга квестов FTB — главный гайд по прогрессии): название, глава, задачи, "
+				"Поиск по квестам сборки (книга квестов FTB Quests или Waybound — главный гайд по прогрессии): название, глава, задачи, "
 						+ "награды, требования и описание. Ищи по-русски или по-английски (босс, предмет, глава).",
 				LlmTool.Schema.object()
 						.string("query", "например 'wither', 'nether', 'diamond' или название главы")

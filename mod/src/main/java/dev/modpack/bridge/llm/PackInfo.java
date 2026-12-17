@@ -55,7 +55,8 @@ public record PackInfo(String name, String notes, String minecraft, String loade
 		} catch (Exception e) {
 			// выгрузки ещё нет — промпт будет без версии
 		}
-		boolean translated = Files.isDirectory(serverDir.resolve(QUESTS_ORIGINAL_DIR));
+		boolean translated = Files.isDirectory(serverDir.resolve(QUESTS_ORIGINAL_DIR))
+				|| dev.modpack.bridge.knowledge.Waybound.hasOriginal(serverDir);
 		return new PackInfo(name, notes, minecraft, loader, modCount, translated);
 	}
 

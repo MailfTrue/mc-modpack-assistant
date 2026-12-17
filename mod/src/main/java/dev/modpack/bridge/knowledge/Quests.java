@@ -25,12 +25,13 @@ import java.util.regex.Pattern;
 public final class Quests {
 	private static final Logger LOG = LoggerFactory.getLogger("modpack-bridge/quests");
 	public static final String QUESTS_DIR = "config/ftbquests/quests";
+	/** Прогресс FTB лежит в <мир>/ftbquests; имя мира — level-name из server.properties, по умолчанию world. */
 	public static final String PROGRESS_DIR = "world/ftbquests";
 	/** Английские оригиналы квестов, если на сервер положен перевод (русская локализация сборки). */
 	public static final String ORIGINAL_DIR = "modpack-bridge/quests-original/quests";
 	public static final int MAX_DESCRIPTION = 1500;
 
-	private static final Pattern FORMAT = Pattern.compile("&[0-9a-fk-or]", Pattern.CASE_INSENSITIVE);
+	private static final Pattern FORMAT = Pattern.compile("[&§][0-9a-fk-or]", Pattern.CASE_INSENSITIVE);
 	private static final Pattern LANGUAGE_MARKER =
 			Pattern.compile("^(English|Español|Espanol|Português|Русский)$", Pattern.CASE_INSENSITIVE);
 	private static final Pattern MANY_NEWLINES = Pattern.compile("\n{3,}");
@@ -87,8 +88,12 @@ public final class Quests {
 		return FORMAT.matcher(text.replace("\\&", "&")).replaceAll("").strip();
 	}
 
-	/** Квесты сервера; если рядом лежат английские оригиналы (ORIGINAL_DIR), добавляет их к каждому квесту. */
+	/** Квесты сервера: Waybound, если он стоит (у Better MC v65+ папка ftbquests — мёртвый остаток), иначе FTB Quests;
+	 * если рядом лежат английские оригиналы (ORIGINAL_DIR), добавляет их к каждому квесту. */
 	public static List<Quest> load(Path serverDir) {
+		if (Waybound.present(serverDir)) {
+			return Waybound.load(serverDir);
+		}
 		List<Quest> quests = loadFrom(serverDir.resolve(QUESTS_DIR));
 		Path originalDir = serverDir.resolve(ORIGINAL_DIR);
 		if (Files.isDirectory(originalDir)) {
@@ -304,7 +309,7 @@ public final class Quests {
 		return switch (kind) {
 			case "item" -> itemId(reward.get("item"));
 			case "xp" -> num(reward.get("xp")) + " опыта";
-			case "xp_levels" -> num(reward.get("xp_levels")) + " уровней опыта";
+			case "xp_levels" -> levels(reward.get("xp_levels"));
 			case "loot", "random", "choice", "all_table" -> "награда из таблицы (" + kind + ")";
 			default -> kind;
 		};
@@ -313,8 +318,11 @@ public final class Quests {
 	// ---------- прогресс команд ----------
 
 	public static List<Team> loadTeams(Path serverDir) {
+		if (Waybound.present(serverDir)) {
+			return Waybound.loadTeams(serverDir);
+		}
 		List<Team> teams = new ArrayList<>();
-		for (Path path : snbtFiles(serverDir.resolve(PROGRESS_DIR))) {
+		for (Path path : snbtFiles(worldDir(serverDir).resolve("ftbquests"))) {
 			Map<String, Object> data;
 			try {
 				data = read(path);
@@ -355,6 +363,41 @@ public final class Quests {
 			}
 		}
 		return out;
+	}
+
+	/** Папка мира: level-name из server.properties (мод читает его сам, для ИИ файл закрыт), иначе world. */
+	public static Path worldDir(Path serverDir) {
+		Path properties = serverDir.resolve("server.properties");
+		if (Files.isRegularFile(properties)) {
+			try {
+				for (String line : Files.readAllLines(properties, StandardCharsets.ISO_8859_1)) {
+					if (line.startsWith("level-name=")) {
+						String name = line.substring("level-name=".length()).strip();
+						if (!name.isEmpty() && !name.contains("..")) {
+							return serverDir.resolve(name);
+						}
+					}
+				}
+			} catch (IOException e) {
+				LOG.warn("квесты: не прочитать server.properties: {}", e.toString());
+			}
+		}
+		return serverDir.resolve("world");
+	}
+
+	/** «5 уровней опыта», «1 уровень опыта», «2 уровня опыта». */
+	static String levels(Object count) {
+		String n = num(count);
+		long v;
+		try {
+			v = Math.abs((long) Double.parseDouble(n));
+		} catch (NumberFormatException e) {
+			return n + " уровней опыта";
+		}
+		long tens = v % 100;
+		long ones = v % 10;
+		String word = tens >= 11 && tens <= 14 ? "уровней" : ones == 1 ? "уровень" : ones >= 2 && ones <= 4 ? "уровня" : "уровней";
+		return n + " " + word + " опыта";
 	}
 
 	// ---------- мелочи ----------
