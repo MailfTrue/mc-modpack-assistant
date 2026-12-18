@@ -58,7 +58,9 @@ slug=$(git -C "$REPO" remote get-url origin | sed -E 's#^(git@github\.com:|https
 release=$(curl -fsSL --max-time 30 "https://api.github.com/repos/$slug/releases/latest" 2>/dev/null | python3 -c '
 import json, sys
 for asset in json.load(sys.stdin).get("assets", []):
-    if asset["name"].startswith("modpack-bridge-") and asset["name"].endswith(".jar"):
+    # Сервер на Fabric: Forge-сборку не берём (до 0.9 был один modpack-bridge-<версия>.jar).
+    name = asset["name"]
+    if name.startswith("modpack-bridge-") and name.endswith(".jar") and not name.startswith("modpack-bridge-forge-"):
         print(asset["name"], asset["browser_download_url"], (asset.get("digest") or "").removeprefix("sha256:"))
         break
 ' 2>/dev/null || true)

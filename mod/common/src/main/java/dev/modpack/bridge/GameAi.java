@@ -16,7 +16,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executor;
-import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
@@ -168,7 +167,7 @@ public final class GameAi {
 	}
 
 	private void rememberMeBlock(ServerPlayer player) {
-		if (!FabricLoader.getInstance().isModLoaded("ae2")) {
+		if (!ModpackBridge.platform().isModLoaded("ae2")) {
 			return;
 		}
 		try {

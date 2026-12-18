@@ -1,75 +1,54 @@
 plugins {
-	id 'net.fabricmc.fabric-loom-remap' version "${loom_version}"
+	id 'architectury-plugin' version "${architectury_plugin_version}"
+	id 'dev.architectury.loom' version "${loom_version}" apply false
+	id 'com.gradleup.shadow' version "${shadow_version}" apply false
 }
 
-version = project.mod_version
-group = project.maven_group
-
-repositories {
-	// API Applied Energistics 2 — только для компиляции; на сервере берётся установленный мод.
-	maven {
-		name = 'ModMaven'
-		url = 'https://modmaven.dev/'
-		content { includeGroup 'appeng' }
-	}
-	mavenCentral()
+architectury {
+	minecraft = project.minecraft_version
 }
 
-// Библиотеки, которые едут внутри jar мода (jar-in-jar): Fabric Loader сам дедуплицирует их
-// с одноимёнными библиотеками других модов. Всё, что сюда попадает, включается вместе
-// с транзитивными зависимостями (см. afterEvaluate ниже).
-configurations {
-	bundled
-	implementation.extendsFrom bundled
+allprojects {
+	group = project.maven_group
+	version = project.mod_version
 }
 
-base {
-	archivesName = project.archives_base_name
-}
+subprojects {
+	apply plugin: 'dev.architectury.loom'
+	apply plugin: 'architectury-plugin'
 
-dependencies {
-	minecraft "com.mojang:minecraft:${project.minecraft_version}"
-	mappings loom.officialMojangMappings()
-	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
-	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
-	modCompileOnly("appeng:appliedenergistics2-fabric:${project.ae2_version}") { transitive = false }
-
-	// Anthropic Java SDK: прямые вызовы Claude API из мода (без Python-сервиса).
-	bundled("com.anthropic:anthropic-java:${project.anthropic_sdk_version}") {
-		// Логгер уже есть в Minecraft; второй экземпляр на classpath ломает slf4j.
-		exclude group: 'org.slf4j'
+	base {
+		// modpack-bridge-fabric-<версия>.jar и modpack-bridge-forge-<версия>.jar
+		archivesName = "${rootProject.archives_base_name}-${project.name}"
 	}
 
-	testImplementation "org.junit.jupiter:junit-jupiter:5.12.2"
-	testRuntimeOnly "org.junit.platform:junit-platform-launcher"
-}
-
-afterEvaluate {
-	configurations.bundled.resolvedConfiguration.resolvedArtifacts.each { artifact ->
-		dependencies.add('include', artifact.moduleVersion.id.toString())
+	repositories {
+		// API Applied Energistics 2 — только для компиляции; на сервере берётся установленный мод.
+		maven {
+			name = 'ModMaven'
+			url = 'https://modmaven.dev/'
+			content { includeGroup 'appeng' }
+		}
+		mavenCentral()
 	}
-}
 
-processResources {
-	def version = project.version
-	inputs.property "version", version
-
-	filesMatching("fabric.mod.json") {
-		expand "version": version
+	loom {
+		silentMojangMappingsLicense()
 	}
-}
 
-// Сервер работает на Java 17.
-tasks.withType(JavaCompile).configureEach {
-	it.options.release = 17
-	it.options.encoding = "UTF-8"
-}
+	dependencies {
+		minecraft "com.mojang:minecraft:${rootProject.minecraft_version}"
+		mappings loom.officialMojangMappings()
+	}
 
-java {
-	sourceCompatibility = JavaVersion.VERSION_17
-	targetCompatibility = JavaVersion.VERSION_17
-}
+	java {
+		sourceCompatibility = JavaVersion.VERSION_17
+		targetCompatibility = JavaVersion.VERSION_17
+	}
 
-test {
-	useJUnitPlatform()
+	// Сервер работает на Java 17.
+	tasks.withType(JavaCompile).configureEach {
+		it.options.release = 17
+		it.options.encoding = 'UTF-8'
+	}
 }

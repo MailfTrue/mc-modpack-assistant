@@ -4,7 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import net.fabricmc.loader.api.FabricLoader;
+import java.util.Optional;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -62,6 +62,14 @@ public final class InventoryExport {
 			out.addProperty("accessories_error", e.toString());
 		}
 		try {
+			JsonArray curios = curios(player);
+			if (curios != null) {
+				out.add("curios", curios);
+			}
+		} catch (Exception | LinkageError e) {
+			out.addProperty("curios_error", e.toString());
+		}
+		try {
 			ItemStack backpack = wornBackpack(player);
 			if (backpack != null && !backpack.isEmpty()) {
 				out.add("worn_backpack", item(backpack, true));
@@ -74,8 +82,13 @@ public final class InventoryExport {
 
 	/** Рюкзак Traveler's Backpack, надетый на спину (хранится в компоненте игрока, а не в слоте). */
 	private static ItemStack wornBackpack(ServerPlayer player) throws ReflectiveOperationException {
-		if (!FabricLoader.getInstance().isModLoaded("travelersbackpack")) {
+		if (!ModpackBridge.platform().isModLoaded("travelersbackpack")) {
 			return null;
+		}
+		if (ModpackBridge.platform().name().equals("Forge")) {
+			// На Forge рюкзак хранится в capability игрока.
+			Class<?> capabilities = Class.forName("com.tiviacz.travelersbackpack.capability.CapabilityUtils");
+			return (ItemStack) capabilities.getMethod("getWearingBackpack", Player.class).invoke(null, player);
 		}
 		Class<?> utils = Class.forName("com.tiviacz.travelersbackpack.component.ComponentUtils");
 		Object component = utils.getMethod("getComponent", Player.class).invoke(null, player);
@@ -90,7 +103,7 @@ public final class InventoryExport {
 	 * если мода нет или его API поменялся, просто ничего не добавляем. null — мода нет.
 	 */
 	private static JsonArray accessories(ServerPlayer player) throws ReflectiveOperationException {
-		if (!FabricLoader.getInstance().isModLoaded("accessories")) {
+		if (!ModpackBridge.platform().isModLoaded("accessories")) {
 			return null;
 		}
 		Class<?> capabilityClass = Class.forName("io.wispforest.accessories.api.AccessoriesCapability");
@@ -117,6 +130,68 @@ public final class InventoryExport {
 			out.add(slot);
 		}
 		return out;
+	}
+
+	/**
+	 * Доп. слоты мода Curios (Forge: кольца, амулеты, пояса…). Через рефлексию, как Accessories: без зависимости
+	 * при сборке. null — мода нет.
+	 */
+	private static JsonArray curios(ServerPlayer player) throws ReflectiveOperationException {
+		if (!ModpackBridge.platform().isModLoaded("curios")) {
+			return null;
+		}
+		Class<?> api = Class.forName("top.theillusivec4.curios.api.CuriosApi");
+		Object lazy = api.getMethod("getCuriosInventory", LivingEntity.class).invoke(null, player);
+		Optional<?> inventory = (Optional<?>) lazy.getClass().getMethod("resolve").invoke(lazy);
+		JsonArray out = new JsonArray();
+		if (inventory.isEmpty()) {
+			return out;
+		}
+		Object handler = inventory.get();
+		Map<?, ?> curios = (Map<?, ?>) publicMethod(handler, "getCurios").invoke(handler);
+		for (Map.Entry<?, ?> entry : curios.entrySet()) {
+			Object stacksHandler = entry.getValue();
+			JsonArray equipped = handlerStacks(publicMethod(stacksHandler, "getStacks").invoke(stacksHandler));
+			JsonArray cosmetic = handlerStacks(publicMethod(stacksHandler, "getCosmeticStacks").invoke(stacksHandler));
+			if (equipped.isEmpty() && cosmetic.isEmpty()) {
+				continue;
+			}
+			JsonObject slot = new JsonObject();
+			slot.addProperty("slot", String.valueOf(entry.getKey()));
+			slot.add("items", equipped);
+			if (!cosmetic.isEmpty()) {
+				slot.add("cosmetic", cosmetic);
+			}
+			out.add(slot);
+		}
+		return out;
+	}
+
+	/** Предметы из IItemHandler Forge (getSlots/getStackInSlot) — без зависимости от классов Forge. */
+	private static JsonArray handlerStacks(Object handler) throws ReflectiveOperationException {
+		JsonArray out = new JsonArray();
+		int slots = (int) publicMethod(handler, "getSlots").invoke(handler);
+		java.lang.reflect.Method get = publicMethod(handler, "getStackInSlot", int.class);
+		for (int i = 0; i < slots; i++) {
+			ItemStack stack = (ItemStack) get.invoke(handler, i);
+			if (!stack.isEmpty()) {
+				out.add(item(stack, true));
+			}
+		}
+		return out;
+	}
+
+	/** Метод из публичного интерфейса: у классов-реализаций модов он может быть недоступен через getClass(). */
+	private static java.lang.reflect.Method publicMethod(Object target, String name, Class<?>... args)
+			throws NoSuchMethodException {
+		for (Class<?> type : target.getClass().getInterfaces()) {
+			try {
+				return type.getMethod(name, args);
+			} catch (NoSuchMethodException ignored) {
+				// следующий интерфейс
+			}
+		}
+		return target.getClass().getMethod(name, args);
 	}
 
 	private static JsonArray stacks(Container container) {

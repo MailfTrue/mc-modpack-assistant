@@ -26,16 +26,16 @@ git diff --quiet && git diff --cached --quiet || { echo "есть незаком
 "$GH" auth status >/dev/null 2>&1 || { echo "gh не залогинен: gh auth login" >&2; exit 1; }
 
 version=$(sed -n 's/^mod_version=//p' mod/gradle.properties | tr -d '\r')
-jar="mod/build/libs/modpack-bridge-$version.jar"
+jar="mod/fabric/build/libs/modpack-bridge-fabric-$version.jar"  # сервер на Fabric
 deployed=$(remote "git -C $REMOTE_REPO rev-parse HEAD")
-installed=$(remote "ls $REMOTE_SERVER/mods/ | sed -n 's/^modpack-bridge-\(.*\)\.jar$/\1/p'" | head -1)
+installed=$(remote "ls $REMOTE_SERVER/mods/ | sed -n 's/^modpack-bridge-\(fabric-\)\{0,1\}\(.*\)\.jar$/\2/p'" | head -1)
 echo "на сервере: код ${deployed:0:7}, мод ${installed:-нет}; локально: код $(git rev-parse --short HEAD), мод $version"
 
 if ! git cat-file -e "$deployed" 2>/dev/null; then
   git fetch -q origin
 fi
 mod_changed=false
-git diff --quiet "$deployed" HEAD -- mod/src mod/build.gradle mod/gradle.properties || mod_changed=true
+git diff --quiet "$deployed" HEAD -- mod/common mod/fabric mod/build.gradle mod/settings.gradle mod/gradle.properties || mod_changed=true
 released=false
 "$GH" release view "v$version" >/dev/null 2>&1 && released=true
 if [ "$mod_changed" = true ] && { [ "$version" = "$installed" ] || [ "$released" = true ]; }; then

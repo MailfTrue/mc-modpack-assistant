@@ -8,10 +8,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import net.fabricmc.fabric.api.transfer.v1.item.ItemStorage;
-import net.fabricmc.fabric.api.transfer.v1.item.ItemVariant;
-import net.fabricmc.fabric.api.transfer.v1.storage.Storage;
-import net.fabricmc.fabric.api.transfer.v1.storage.StorageView;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.locale.Language;
@@ -111,12 +107,13 @@ public final class NearbyContainers {
 		if (SKIP_NAMESPACES.contains(blockId.substring(0, blockId.indexOf(':')))) {
 			return null;
 		}
-		// Двойной сундук: Fabric отдаёт обе половины целиком через каждую — считаем по одной («левой»).
+		// Двойной сундук: и Fabric, и Forge отдают обе половины целиком через каждую — считаем по одной («левой»).
 		if (state.hasProperty(ChestBlock.TYPE) && state.getValue(ChestBlock.TYPE) == ChestType.RIGHT) {
 			return null;
 		}
-		Storage<ItemVariant> storage = ItemStorage.SIDED.find(level, pos, state, blockEntity, null);
-		if (storage == null && !(blockEntity instanceof Container)) {
+		Platform platform = ModpackBridge.platform();
+		boolean storage = platform.hasItemStorage(level, pos, state, blockEntity);
+		if (!storage && !(blockEntity instanceof Container)) {
 			return null; // не хранилище
 		}
 		String name = Language.getInstance().getOrDefault(state.getBlock().getDescriptionId(), blockId);
@@ -125,16 +122,12 @@ public final class NearbyContainers {
 		if (tag.contains("LootTable")) {
 			return new Found(pos, blockId, name, Map.of(), true);
 		}
-		Map<String, Long> items = new LinkedHashMap<>();
-		if (storage != null) {
-			for (StorageView<ItemVariant> view : storage) {
-				if (!view.isResourceBlank() && view.getAmount() > 0) {
-					String id = BuiltInRegistries.ITEM.getKey(view.getResource().getItem()).toString();
-					items.merge(id, view.getAmount(), Long::sum);
-				}
+		Map<String, Long> items = storage ? platform.storedItems(level, pos, state, blockEntity) : null;
+		if (items == null) {
+			if (!(blockEntity instanceof Container container)) {
+				return null;
 			}
-		} else {
-			Container container = (Container) blockEntity;
+			items = new LinkedHashMap<>();
 			for (int slot = 0; slot < container.getContainerSize(); slot++) {
 				ItemStack stack = container.getItem(slot);
 				if (!stack.isEmpty()) {

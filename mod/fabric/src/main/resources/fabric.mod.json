@@ -8,7 +8,7 @@
 	"license": "MIT",
 	"environment": "server",
 	"entrypoints": {
-		"server": ["dev.modpack.bridge.ModpackBridge"]
+		"server": ["dev.modpack.bridge.fabric.FabricBridge"]
 	},
 	"mixins": ["modpack_bridge.mixins.json"],
 	"depends": {

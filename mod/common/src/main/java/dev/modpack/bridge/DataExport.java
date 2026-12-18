@@ -13,7 +13,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.NonNullList;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
@@ -182,15 +181,13 @@ public final class DataExport {
 
 	private static JsonArray mods() {
 		JsonArray out = new JsonArray();
-		FabricLoader.getInstance().getAllMods().forEach(mod -> {
+		for (Platform.ModInfo mod : ModpackBridge.platform().mods()) {
 			JsonObject json = new JsonObject();
-			json.addProperty("id", mod.getMetadata().getId());
-			json.addProperty("name", mod.getMetadata().getName());
-			json.addProperty("version", mod.getMetadata().getVersion().getFriendlyString());
-			if (mod.getContainingMod().isEmpty()) {
-				out.add(json); // вложенные библиотеки (jar-in-jar) не нужны
-			}
-		});
+			json.addProperty("id", mod.id());
+			json.addProperty("name", mod.name());
+			json.addProperty("version", mod.version());
+			out.add(json);
+		}
 		return out;
 	}
 
