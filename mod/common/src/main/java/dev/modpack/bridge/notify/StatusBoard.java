@@ -1,6 +1,5 @@
-package dev.modpack.bridge.telegram;
+package dev.modpack.bridge.notify;
 
-import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.modpack.bridge.knowledge.LiveServer;
@@ -19,16 +18,18 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
-/** Закреплённое сообщение со статусом сервера: одно на чат, бот его редактирует, а не пишет заново. */
+/**
+ * Сообщение со статусом сервера: одно на канал, бот его редактирует, а не пишет заново.
+ * Логика (фазы, сверка с сервером, память об id сообщения) общая; отправку, правку и разметку
+ * даёт {@link Target} конкретного мессенджера.
+ */
 public final class StatusBoard {
 	private static final Logger LOG = LoggerFactory.getLogger("modpack-bridge/status");
-	/** id закреплённого сообщения переживает перезапуски — иначе каждый старт сервера плодил бы новое. */
-	public static final String STATE_FILE = "modpack-bridge/status-message.json";
 	/** Сверка со списком игроков на сервере — на случай пропущенных событий. */
-	static long refreshSeconds = 5 * 60;
-	static long firstRefreshSeconds = 15;
+	public static long refreshSeconds = 5 * 60;
+	public static long firstRefreshSeconds = 15;
 	/** Вход/выход: игрок попадает в список (и пропадает из него) чуть позже события. */
-	static long eventDelayMillis = 2000;
+	public static long eventDelayMillis = 2000;
 
 	public enum Phase { STARTING, ONLINE, OFFLINE }
 
@@ -42,70 +43,66 @@ public final class StatusBoard {
 		}
 	}
 
-	public static String render(ServerState state, String pack, String address) {
+	/** Мессенджер: что умеет делать с сообщением статуса. */
+	public interface Target {
+		/** Текст статуса в разметке мессенджера. */
+		String render(ServerState state);
+
+		/** Отправить новое сообщение (и закрепить, если нужно); вернуть его id. */
+		String post(String text) throws IOException, InterruptedException;
+
+		/** Заменить текст сообщения; false — сообщения больше нет (удалили), надо отправить новое. */
+		boolean edit(String messageId, String text) throws IOException, InterruptedException;
+
+		/** Описание ошибки для лога без секретов. */
+		String describe(Exception e);
+	}
+
+	public static String render(ServerState state, String pack, String address, Markup m) {
 		List<String> lines = new ArrayList<>();
 		if (state.phase() == Phase.ONLINE) {
-			lines.add("🟢 <b>Сервер онлайн</b>");
+			lines.add("🟢 " + m.bold("Сервер онлайн"));
 			String count = state.maxPlayers() != null && state.maxPlayers() > 0
 					? state.players().size() + "/" + state.maxPlayers() : String.valueOf(state.players().size());
 			List<String> sorted = new ArrayList<>(state.players());
 			sorted.sort(Comparator.comparing(s -> s.toLowerCase(Locale.ROOT)));
 			List<String> names = new ArrayList<>();
 			for (String p : sorted) {
-				names.add(TelegramFormat.escape(p));
+				names.add(m.escape(p));
 			}
 			lines.add("👥 Игроки " + count + (names.isEmpty() ? " — никого" : ": " + String.join(", ", names)));
 		} else if (state.phase() == Phase.STARTING) {
-			lines.add("🟡 <b>Сервер запускается…</b>");
+			lines.add("🟡 " + m.bold("Сервер запускается…"));
 		} else {
-			lines.add("🔴 <b>Сервер выключен</b>");
+			lines.add("🔴 " + m.bold("Сервер выключен"));
 		}
 		if (address != null && !address.isEmpty()) {
-			lines.add("🌐 Адрес: <code>" + TelegramFormat.escape(address) + "</code>");
+			lines.add("🌐 Адрес: " + m.code(m.escape(address)));
 		}
 		if (pack != null && !pack.isEmpty()) {
-			lines.add("🧩 " + TelegramFormat.escape(pack));
+			lines.add("🧩 " + m.escape(pack));
 		}
 		return String.join("\n", lines);
 	}
 
-	public static JsonObject keyboard(String panelUrl) {
-		if (panelUrl == null || panelUrl.isEmpty()) {
-			return null;
-		}
-		JsonObject button = new JsonObject();
-		button.addProperty("text", "Открыть панель");
-		button.addProperty("url", panelUrl);
-		JsonArray row = new JsonArray();
-		row.add(button);
-		JsonArray rows = new JsonArray();
-		rows.add(row);
-		JsonObject markup = new JsonObject();
-		markup.add("inline_keyboard", rows);
-		return markup;
-	}
-
-	private final TelegramApi api;
-	private final long chatId;
+	private final Target target;
+	private final String channelKey;
 	private final Path stateFile;
-	private final String pack;
-	private final String address;
-	private final String panelUrl;
 	private final LiveServer live;
 	private final ScheduledExecutorService scheduler;
 	private volatile ServerState state = ServerState.starting();
-	private Integer messageId;
+	private String messageId;
 	private String shown;
 	private final Object lock = new Object();
 
-	public StatusBoard(TelegramApi api, long chatId, Path serverDir, String pack, String address, String panelUrl,
-			LiveServer live) {
-		this.api = api;
-		this.chatId = chatId;
-		this.stateFile = serverDir.resolve(STATE_FILE);
-		this.pack = pack == null ? "" : pack;
-		this.address = address == null ? "" : address;
-		this.panelUrl = panelUrl == null ? "" : panelUrl;
+	/**
+	 * @param channelKey id чата/канала — сохраняется рядом с id сообщения, чтобы не править сообщение в другом канале
+	 * @param stateFile  файл с id сообщения: он переживает перезапуски, иначе каждый старт плодил бы новое сообщение
+	 */
+	public StatusBoard(Target target, String channelKey, Path stateFile, LiveServer live) {
+		this.target = target;
+		this.channelKey = channelKey;
+		this.stateFile = stateFile;
 		this.live = live;
 		this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
 			Thread t = new Thread(r, "modpack-bridge-status");
@@ -138,6 +135,9 @@ public final class StatusBoard {
 
 	/** Событие сервера (любой поток): всё делается в фоне. */
 	public void onEvent(String kind) {
+		if (scheduler.isShutdown()) {
+			return;
+		}
 		switch (kind) {
 			case "server_started" -> scheduler.execute(() -> {
 				state = new ServerState(Phase.ONLINE, state.players(), state.maxPlayers());
@@ -171,63 +171,34 @@ public final class StatusBoard {
 	}
 
 	private void publish() {
-		String text = render(state, pack, address);
+		String text = target.render(state);
 		synchronized (lock) {
 			if (text.equals(shown)) {
 				return;
 			}
 			try {
-				if (messageId != null && edit(text)) {
+				if (messageId != null && target.edit(messageId, text)) {
 					shown = text;
 					return;
 				}
-				post(text);
+				messageId = target.post(text);
+				save();
 				shown = text;
 			} catch (IOException e) {
-				LOG.error("статус: не удалось обновить закреплённое сообщение: {}", TelegramApi.describe(e));
+				LOG.error("статус: не удалось обновить сообщение: {}", target.describe(e));
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 			}
 		}
 	}
 
-	/** false — сообщения больше нет (удалили), надо отправить новое. */
-	private boolean edit(String text) throws IOException, InterruptedException {
-		try {
-			api.editMessageText(chatId, messageId, text, keyboard(panelUrl));
-		} catch (TelegramApi.ApiException e) {
-			if (e.isBadRequest()) {
-				String d = e.description.toLowerCase(Locale.ROOT);
-				if (d.contains("not modified")) {
-					return true;
-				}
-				if (d.contains("not found") || d.contains("can't be edited")) {
-					return false;
-				}
-			}
-			throw e;
-		}
-		return true;
-	}
-
-	private void post(String text) throws IOException, InterruptedException {
-		JsonObject message = api.sendMessage(chatId, text, "HTML", null, true, keyboard(panelUrl));
-		messageId = message.get("message_id").getAsInt();
-		save();
-		try {
-			api.pinChatMessage(chatId, messageId);
-		} catch (TelegramApi.ApiException e) {
-			LOG.warn("статус: не удалось закрепить (нужны права админа «закреплять сообщения»): {}", e.description);
-		}
-	}
-
-	private Integer load() {
+	private String load() {
 		try {
 			JsonObject data = JsonParser.parseString(Files.readString(stateFile, StandardCharsets.UTF_8)).getAsJsonObject();
-			if (!data.has("chat_id") || data.get("chat_id").getAsLong() != chatId || !data.has("message_id")) {
+			if (!data.has("chat_id") || !data.get("chat_id").getAsString().equals(channelKey) || !data.has("message_id")) {
 				return null;
 			}
-			return data.get("message_id").getAsInt();
+			return data.get("message_id").getAsString();
 		} catch (IOException | RuntimeException e) {
 			return null;
 		}
@@ -237,7 +208,7 @@ public final class StatusBoard {
 		try {
 			Files.createDirectories(stateFile.getParent());
 			JsonObject data = new JsonObject();
-			data.addProperty("chat_id", chatId);
+			data.addProperty("chat_id", channelKey);
 			data.addProperty("message_id", messageId);
 			Files.writeString(stateFile, data.toString(), StandardCharsets.UTF_8);
 		} catch (IOException e) {

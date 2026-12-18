@@ -84,7 +84,7 @@ class GameQuestionsTest {
 		}
 		String clipped = GameQuestions.clipForGame(longText.toString().strip(), true, 500);
 		assertTrue(clipped.length() < 560, String.valueOf(clipped.length()));
-		assertTrue(clipped.endsWith("…(полный ответ — в Telegram)"), clipped);
+		assertTrue(clipped.endsWith("…(полный ответ — у бота в Telegram/Discord)"), clipped);
 		assertTrue(clipped.contains("Абзац 0"));
 		assertTrue(GameQuestions.clipForGame(longText.toString(), false, 500).endsWith("…(спроси подробнее отдельным вопросом)"));
 	}

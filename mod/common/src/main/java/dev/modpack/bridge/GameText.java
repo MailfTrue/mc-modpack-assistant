@@ -94,8 +94,17 @@ public final class GameText {
 	}
 
 	public static Component telegram(String from, String text) {
+		return remote("[TG] ", ChatFormatting.AQUA, from, text);
+	}
+
+	public static Component discord(String from, String text) {
+		return remote("[DS] ", ChatFormatting.BLUE, from, text);
+	}
+
+	/** Сообщение из мессенджера в игровом чате: метка источника, имя, текст (длинный — обрезается). */
+	private static Component remote(String tag, ChatFormatting tagColor, String from, String text) {
 		String clipped = text.length() > MAX_TG_TEXT ? text.substring(0, MAX_TG_TEXT) + "…" : text;
-		return Component.literal("[TG] ").withStyle(ChatFormatting.AQUA)
+		return Component.literal(tag).withStyle(tagColor)
 				.append(Component.literal(from).withStyle(ChatFormatting.YELLOW))
 				.append(Component.literal(": " + clipped).withStyle(ChatFormatting.WHITE));
 	}
