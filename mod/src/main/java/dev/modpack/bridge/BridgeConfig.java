@@ -7,42 +7,38 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.SecureRandom;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 
 /**
- * config/modpack-bridge.json — единый конфиг и мода, и brain (brain читает тот же файл).
- * При первом запуске создаётся с новым случайным токеном моста. Закрыт от чтения ИИ.
+ * config/modpack-bridge.json — единственный конфиг: ключ API, Telegram, события.
+ * Создаётся при первом запуске и перезаписывается при каждом старте (так появляются новые поля).
+ * Закрыт от чтения ИИ: здесь секреты.
  */
 public final class BridgeConfig {
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().serializeNulls().create();
 
-	public String url = "ws://127.0.0.1:8765";
-	public String token = "";
-	public Brain brain = new Brain();
-	public Telegram telegram = new Telegram();
 	public Llm llm = new Llm();
+	public Telegram telegram = new Telegram();
 	public Events events = new Events();
-	/** Выгружать предметы и рецепты для ИИ при старте сервера и после /reload. */
+	/** Выгружать предметы и рецепты для ИИ при старте сервера и после /reload (нужно для инструментов pack). */
 	public boolean export = true;
 
-	/** brain запускается сервером как дочерний процесс и останавливается вместе с ним. */
-	public static final class Brain {
-		public boolean autostart = true;
-		/** Папка brain/ из репозитория. Пусто — автозапуск выключен. */
-		public String dir = "";
-		/** Команда запуска; к ней добавляются --server-dir и --exit-on-stdin-eof. */
-		public List<String> command = new ArrayList<>(List.of("uv", "run", "modpack-brain", "run"));
-	}
-
 	public static final class Telegram {
+		/** Токен бота от @BotFather; пусто — Telegram выключен. */
 		public String token = "";
+		/** Чаты, где бот отвечает (id группы отрицательный). Узнать: /chatid в чате с ботом. */
 		public List<Long> allowedChatIds = new ArrayList<>();
-		/** Куда слать события сервера; null — первый из allowedChatIds. */
+		/** Куда слать события сервера и копии вопросов из игры; null — первый из allowedChatIds. */
 		public Long eventsChatId;
 		public Status status = new Status();
+
+		public Long eventsChat() {
+			if (eventsChatId != null) {
+				return eventsChatId;
+			}
+			return allowedChatIds != null && !allowedChatIds.isEmpty() ? allowedChatIds.get(0) : null;
+		}
 	}
 
 	/** Закреплённое сообщение со статусом сервера в чате событий; бот его обновляет. */
@@ -55,15 +51,42 @@ public final class BridgeConfig {
 	}
 
 	public static final class Llm {
-		/** Название сборки для ИИ (пусто — «модпак»). Версию игры и число модов brain узнаёт сам. */
+		/** Бэкенд: пока только "anthropic" (Claude API). */
+		public String provider = "anthropic";
+		/** Ключ Claude API (console.anthropic.com). Пусто — берётся из переменной окружения ANTHROPIC_API_KEY. */
+		public String apiKey = "";
+		/** Свой адрес API (прокси); пусто — api.anthropic.com. */
+		public String baseUrl = "";
+		/** Название сборки для ИИ (пусто — «модпак»). Версию игры и число модов мод узнаёт сам. */
 		public String packName = "";
 		/** Заметки о сборке для ИИ: жанр, особенности, что важно знать (свободный текст). */
 		public String packNotes = "";
-		/** sonnet | opus | haiku или полный id модели. */
-		public String model = "sonnet";
+		/** claude-opus-5-5 (умнее, дороже) | claude-sonnet-5-5 | claude-haiku-5-5 (дёшево); можно кратко: opus/sonnet/haiku. */
+		public String model = "claude-opus-5-5";
+		/** Глубина размышлений: low | medium | high | xhigh | max. */
+		public String effort = "medium";
+		/** Максимум запросов к API на один вопрос (каждый вызов инструмента — ход). */
 		public int maxTurns = 30;
+		/** Максимум токенов в одном ответе модели. */
+		public int maxTokens = 16000;
+		/** Сколько секунд ждать ответ целиком. */
 		public int timeoutSeconds = 240;
 		public int questionsPerUserPerDay = 50;
+		/** Сколько вопросов обрабатывать одновременно. */
+		public int maxParallel = 2;
+		/** Разрешить модели искать в интернете (web_search/web_fetch, оплачивается отдельно). */
+		public boolean webSearch = true;
+		/** Серверный запасной вариант при отказе классификаторов безопасности (только у поддерживающих моделей). */
+		public boolean fallbacks = true;
+
+		/** Ключ из конфига или из окружения; null — ИИ выключен. Никогда не логировать. */
+		public String resolveApiKey() {
+			if (apiKey != null && !apiKey.isBlank()) {
+				return apiKey.strip();
+			}
+			String env = System.getenv("ANTHROPIC_API_KEY");
+			return env != null && !env.isBlank() ? env.strip() : null;
+		}
 	}
 
 	public static final class Events {
@@ -86,11 +109,11 @@ public final class BridgeConfig {
 		if (config == null) {
 			config = new BridgeConfig();
 		}
-		if (config.brain == null) {
-			config.brain = new Brain();
-		}
 		if (config.telegram == null) {
 			config.telegram = new Telegram();
+		}
+		if (config.telegram.allowedChatIds == null) {
+			config.telegram.allowedChatIds = new ArrayList<>();
 		}
 		if (config.telegram.status == null) {
 			config.telegram.status = new Status();
@@ -101,18 +124,9 @@ public final class BridgeConfig {
 		if (config.events == null) {
 			config.events = new Events();
 		}
-		if (config.token == null || config.token.isBlank()) {
-			config.token = newToken();
-		}
-		// Перезаписываем всегда: так в файле появляются новые поля после обновления мода.
+		// Перезаписываем всегда: так в файле появляются новые поля после обновления мода (а старые исчезают).
 		Files.createDirectories(path.getParent());
 		Files.writeString(path, GSON.toJson(config), StandardCharsets.UTF_8);
 		return config;
-	}
-
-	static String newToken() {
-		byte[] bytes = new byte[32];
-		new SecureRandom().nextBytes(bytes);
-		return HexFormat.of().formatHex(bytes);
 	}
 }

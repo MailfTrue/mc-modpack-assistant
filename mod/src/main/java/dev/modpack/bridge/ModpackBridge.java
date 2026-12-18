@@ -1,12 +1,32 @@
 package dev.modpack.bridge;
 
-import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
-import java.net.URI;
+import dev.modpack.bridge.game.GameQuestions;
+import dev.modpack.bridge.knowledge.KnowledgeIndex;
+import dev.modpack.bridge.knowledge.KnowledgeTools;
+import dev.modpack.bridge.knowledge.LiveServer;
+import dev.modpack.bridge.llm.AnthropicProvider;
+import dev.modpack.bridge.llm.Assistant;
+import dev.modpack.bridge.llm.DailyLimit;
+import dev.modpack.bridge.llm.FileAccess;
+import dev.modpack.bridge.llm.FileTools;
+import dev.modpack.bridge.llm.LlmProvider;
+import dev.modpack.bridge.llm.LlmTool;
+import dev.modpack.bridge.llm.PackInfo;
+import dev.modpack.bridge.llm.Prompts;
+import dev.modpack.bridge.telegram.Events;
+import dev.modpack.bridge.telegram.StatusBoard;
+import dev.modpack.bridge.telegram.TelegramApi;
+import dev.modpack.bridge.telegram.TelegramBot;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import net.fabricmc.api.DedicatedServerModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
@@ -22,18 +42,22 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Серверный мост: события сервера → brain (→ Telegram), сообщения и ответы ИИ из brain → игровой чат.
- * Клиентам ставить не нужно.
+ * Серверный мод: ИИ-помощник (/ai в игре, Claude API напрямую), Telegram-бот (вопросы, события сервера,
+ * мост чата) и индекс знаний о сборке — всё в одном jar, без внешних сервисов. Клиентам ставить не нужно.
  */
 public final class ModpackBridge implements DedicatedServerModInitializer {
 	public static final String MOD_ID = "modpack_bridge";
 	private static final Logger LOG = LoggerFactory.getLogger(MOD_ID);
 
-	private static BridgeClient client;
 	private static BridgeConfig config;
-	private static BrainProcess brain;
 	private static GameAi gameAi;
+	private static Assistant assistant;
+	private static KnowledgeIndex knowledge;
+	private static TelegramBot telegram;
+	private static StatusBoard status;
+	private static volatile Prompts prompts;
 	private static volatile MinecraftServer server;
+	private static Path serverDir;
 
 	@Override
 	public void onInitializeServer() {
@@ -46,18 +70,66 @@ public final class ModpackBridge implements DedicatedServerModInitializer {
 		}
 		String version = FabricLoader.getInstance().getModContainer(MOD_ID)
 				.map(c -> c.getMetadata().getVersion().getFriendlyString()).orElse("?");
-		// Папка сервера = родитель config/.
-		brain = BrainProcess.fromConfig(config.brain, FabricLoader.getInstance().getConfigDir().getParent());
-		if (brain != null) {
-			brain.start();
+		serverDir = FabricLoader.getInstance().getGameDir().toAbsolutePath().normalize();
+		knowledge = new KnowledgeIndex(serverDir);
+		prompts = new Prompts(PackInfo.detect(serverDir, config.llm.packName, config.llm.packNotes));
+		LiveServer live = new ServerLive();
+
+		assistant = buildAssistant(live);
+		if (!config.telegram.token.isBlank()) {
+			TelegramApi api = new TelegramApi(config.telegram.token.strip());
+			TelegramBot.Settings settings = new TelegramBot.Settings(new HashSet<>(config.telegram.allowedChatIds),
+					config.telegram.eventsChat(), config.llm.questionsPerUserPerDay, config.llm.packName);
+			telegram = new TelegramBot(api, assistant, () -> prompts.telegram(), settings, live, (from, text) -> {
+				MinecraftServer s = server;
+				if (s != null && !text.isBlank()) {
+					s.execute(() -> s.getPlayerList().broadcastSystemMessage(GameText.telegram(from, text), false));
+				}
+			});
+			if (settings.eventsChatId() != null && config.telegram.status.pinned) {
+				status = new StatusBoard(api, settings.eventsChatId(), serverDir, config.llm.packName,
+						config.telegram.status.address, config.telegram.status.panelUrl, live);
+			}
+		} else {
+			LOG.info("telegram: токен не задан — бот выключен");
 		}
-		client = new BridgeClient(URI.create(config.url), config.token, version, new Inbound());
-		gameAi = new GameAi(client);
-		client.start(brain != null ? Duration.ofSeconds(3) : Duration.ZERO);
+
+		GameQuestions questions = assistant == null ? null : new GameQuestions(
+				(q, system, session) -> assistant.ask(q, system, List.of(), session),
+				() -> prompts.game(),
+				new DailyLimit(config.llm.questionsPerUserPerDay),
+				telegram == null ? null : (player, q, answer, session) -> telegram.mirrorGameQuestion(player, q, answer, session));
+		gameAi = new GameAi(questions, assistant == null ? Runnable::run : assistant.executor(), knowledge);
+
 		CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> gameAi.register(dispatcher));
 		registerEvents();
 		Highlighter.register();
-		LOG.info("Modpack Bridge {} started, brain: {}", version, config.url);
+		LOG.info("Modpack Bridge {} started: ИИ {}, Telegram {}", version,
+				assistant == null ? "выключен (нет llm.apiKey)" : assistant.model(),
+				telegram == null ? "выключен" : "включён");
+	}
+
+	/** null — ключа нет: /ai и бот отвечают, что ИИ не настроен. Ключ в логи не попадает. */
+	private static Assistant buildAssistant(LiveServer live) {
+		String apiKey = config.llm.resolveApiKey();
+		if (apiKey == null) {
+			LOG.warn("ИИ выключен: задай llm.apiKey в config/modpack-bridge.json или переменную окружения ANTHROPIC_API_KEY");
+			return null;
+		}
+		String providerName = config.llm.provider == null ? "anthropic" : config.llm.provider.strip().toLowerCase();
+		LlmProvider provider;
+		if (providerName.isEmpty() || providerName.equals("anthropic")) {
+			provider = new AnthropicProvider(new AnthropicProvider.Settings(apiKey, config.llm.baseUrl,
+					config.llm.model, config.llm.effort, config.llm.maxTurns, Math.max(1024, config.llm.maxTokens),
+					config.llm.webSearch, config.llm.fallbacks));
+		} else {
+			LOG.error("ИИ выключен: неизвестный llm.provider '{}' (поддерживается anthropic)", providerName);
+			return null;
+		}
+		List<LlmTool> tools = new ArrayList<>(new KnowledgeTools(knowledge, live).tools());
+		tools.addAll(new FileTools(new FileAccess(serverDir)).tools());
+		return new Assistant(provider, tools, Duration.ofSeconds(Math.max(30, config.llm.timeoutSeconds)),
+				config.llm.maxParallel);
 	}
 
 	private static void registerEvents() {
@@ -66,218 +138,254 @@ public final class ModpackBridge implements DedicatedServerModInitializer {
 		ServerLifecycleEvents.SERVER_STARTING.register(s -> {
 			server = s;
 			gameAi.setServer(s);
+			if (telegram != null) {
+				telegram.start();
+			}
+			if (status != null) {
+				background("modpack-bridge-status-start", () -> status.start());
+			}
 		});
-		ServerLifecycleEvents.SERVER_STARTED.register(server -> {
+		ServerLifecycleEvents.SERVER_STARTED.register(s -> {
 			if (events.server) {
-				client.send(event("server_started"));
+				notify(Events.Event.of("server_started"));
 			}
-			exportData(server);
-		});
-		ServerLifecycleEvents.END_DATA_PACK_RELOAD.register((server, resources, success) -> {
-			if (success) {
-				exportData(server);
+			if (status != null) {
+				status.onEvent("server_started");
+			}
+			if (config.export) {
+				exportData(s);
+			} else {
+				background("modpack-bridge-index", ModpackBridge::rebuildIndex);
 			}
 		});
-		ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+		ServerLifecycleEvents.END_DATA_PACK_RELOAD.register((s, resources, success) -> {
+			if (success && config.export) {
+				exportData(s);
+			}
+		});
+		ServerLifecycleEvents.SERVER_STOPPING.register(s -> {
 			if (events.server) {
-				client.send(event("server_stopping"));
+				notify(Events.Event.of("server_stopping"));
+			}
+			if (status != null) {
+				status.onEvent("server_stopping");
 			}
 		});
-		ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
-			client.shutdown(Duration.ofSeconds(3));
-			if (brain != null) {
-				brain.stop();
-			}
-		});
+		ServerLifecycleEvents.SERVER_STOPPED.register(s -> shutdown());
 
-		ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+		ServerPlayConnectionEvents.JOIN.register((handler, sender, s) -> {
 			if (events.joinLeave) {
-				client.send(playerEvent("join", handler.getPlayer()));
+				notify(Events.Event.player("join", handler.getPlayer().getGameProfile().getName()));
+			}
+			if (status != null) {
+				status.onEvent("join");
 			}
 		});
-		ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+		ServerPlayConnectionEvents.DISCONNECT.register((handler, s) -> {
 			if (events.joinLeave) {
-				client.send(playerEvent("leave", handler.getPlayer()));
+				notify(Events.Event.player("leave", handler.getPlayer().getGameProfile().getName()));
+			}
+			if (status != null) {
+				status.onEvent("leave");
 			}
 		});
-
 		ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
 			if (events.death && entity instanceof ServerPlayer player) {
-				JsonObject json = playerEvent("death", player);
-				json.addProperty("message", source.getLocalizedDeathMessage(player).getString());
-				client.send(json);
+				notify(Events.Event.death(player.getGameProfile().getName(),
+						source.getLocalizedDeathMessage(player).getString()));
 			}
 		});
-
 		ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) -> {
 			if (events.chat) {
-				JsonObject json = playerEvent("chat", sender);
-				json.addProperty("message", message.decoratedContent().getString());
-				client.send(json);
+				notify(Events.Event.chat(sender.getGameProfile().getName(), message.decoratedContent().getString()));
 			}
 		});
 	}
 
-	/** Выгрузка предметов и рецептов для ИИ в <сервер>/modpack-bridge/export (см. DataExport). */
-	private static void exportData(MinecraftServer s) {
-		if (!config.export) {
+	/** Вызывается из миксина, когда игрок впервые получил достижение. */
+	public static void onAdvancement(ServerPlayer player, DisplayInfo display) {
+		if (config == null || !config.events.advancement) {
 			return;
 		}
-		Path dir = FabricLoader.getInstance().getGameDir().resolve("modpack-bridge").resolve("export");
+		notify(Events.Event.advancement(player.getGameProfile().getName(), display.getTitle().getString(),
+				display.getDescription().getString(), display.getFrame().getName()));
+	}
+
+	private static void notify(Events.Event event) {
+		if (telegram == null) {
+			return;
+		}
+		String text = Events.format(event);
+		if (text != null) {
+			// События сервера — со звуком; ответы бота — без.
+			telegram.notify(text, false);
+		}
+	}
+
+	/** Выгрузка предметов и рецептов для ИИ в <сервер>/modpack-bridge/export (см. DataExport), затем индекс. */
+	private static void exportData(MinecraftServer s) {
+		Path dir = serverDir.resolve("modpack-bridge").resolve("export");
 		try {
-			DataExport.run(s, dir, () -> {
-				JsonObject json = new JsonObject();
-				json.addProperty("type", "data_exported");
-				json.addProperty("dir", dir.toAbsolutePath().toString());
-				client.send(json);
-			});
+			DataExport.run(s, dir, ModpackBridge::rebuildIndex);
 		} catch (Exception | LinkageError e) {
 			// Выгрузка — вспомогательная функция: никогда не роняем из-за неё сервер.
 			LOG.error("data export failed", e);
 		}
 	}
 
-	/** Вызывается из миксина, когда игрок впервые получил достижение. */
-	public static void onAdvancement(ServerPlayer player, DisplayInfo display) {
-		if (client == null || !config.events.advancement) {
-			return;
+	/** В фоновом потоке: индекс из выгрузки (с чтением jar-файлов модов) и промпт с версией игры. */
+	private static void rebuildIndex() {
+		try {
+			knowledge.ensure();
+			prompts = new Prompts(PackInfo.detect(serverDir, config.llm.packName, config.llm.packNotes));
+		} catch (RuntimeException e) {
+			LOG.error("индекс: ошибка пересборки", e);
 		}
-		JsonObject json = playerEvent("advancement", player);
-		json.addProperty("title", display.getTitle().getString());
-		json.addProperty("description", display.getDescription().getString());
-		json.addProperty("frame", display.getFrame().getName());
-		client.send(json);
 	}
 
-	/** Сообщения от brain. Приходят в сетевом потоке — вся работа переносится в серверный. */
-	private static final class Inbound implements BridgeClient.Handler {
-		@Override
-		public void onMessage(JsonObject message) {
-			MinecraftServer s = server;
-			if (s == null) {
-				return;
+	private static void background(String name, Runnable task) {
+		Thread t = new Thread(() -> {
+			try {
+				task.run();
+			} catch (RuntimeException e) {
+				LOG.error("{}: ошибка", name, e);
 			}
-			s.execute(() -> handle(s, message));
+		}, name);
+		t.setDaemon(true);
+		t.start();
+	}
+
+	private static void shutdown() {
+		if (status != null) {
+			Thread t = new Thread(() -> status.stop(true), "modpack-bridge-status-stop");
+			t.setDaemon(true);
+			t.start();
+			try {
+				t.join(5000);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+		}
+		if (telegram != null) {
+			telegram.stop();
+		}
+		if (assistant != null) {
+			assistant.close();
+		}
+		server = null;
+	}
+
+	/** Живые данные: выполняет запрос в серверном потоке и ждёт результат (не дольше 10 с). */
+	private static final class ServerLive implements LiveServer {
+		private static final long TIMEOUT_SECONDS = 10;
+
+		@Override
+		public boolean connected() {
+			return server != null;
 		}
 
 		@Override
-		public void onConnectionLost() {
-			MinecraftServer s = server;
-			if (s != null) {
-				s.execute(gameAi::onConnectionLost);
+		public List<String> online() {
+			try {
+				return submit(s -> s.getPlayerList().getPlayers().stream().map(p -> p.getGameProfile().getName()).toList());
+			} catch (LiveException e) {
+				return List.of();
 			}
 		}
 
-		private void handle(MinecraftServer s, JsonObject message) {
-			String type = message.has("type") ? message.get("type").getAsString() : "";
-			switch (type) {
-				case "chat" -> {
-					String from = message.has("from") ? message.get("from").getAsString() : "?";
-					String text = message.has("text") ? message.get("text").getAsString() : "";
-					if (!text.isBlank()) {
-						s.getPlayerList().broadcastSystemMessage(GameText.telegram(from, text), false);
-					}
+		@Override
+		public int maxPlayers() {
+			try {
+				return submit(s -> s.getPlayerList().getMaxPlayers());
+			} catch (LiveException e) {
+				return 0;
+			}
+		}
+
+		@Override
+		public JsonObject inventory(String player) throws LiveException {
+			return submit(s -> {
+				ServerPlayer p = find(s, player);
+				try {
+					return InventoryExport.of(p);
+				} catch (Exception | LinkageError e) {
+					throw new Wrapped(new LiveException("не удалось прочитать инвентарь: " + e));
 				}
-				case "ai_answer" -> gameAi.onAnswer(message);
-				case "request" -> client.send(response(s, message));
-				default -> LOG.debug("unknown message from brain: {}", type);
-			}
+			});
 		}
 
-		private ServerPlayer findPlayer(MinecraftServer s, JsonObject request) {
-			String name = request.has("player") ? request.get("player").getAsString() : "";
+		@Override
+		public JsonObject meStorage(String player) throws LiveException {
+			if (!FabricLoader.getInstance().isModLoaded("ae2")) {
+				throw new LiveException("Applied Energistics 2 не установлен");
+			}
+			return submit(s -> {
+				ServerPlayer p = find(s, player);
+				try {
+					return Ae2Access.storage(p, gameAi.recentMeBlock(p.getUUID()));
+				} catch (Exception | LinkageError e) {
+					throw new Wrapped(new LiveException("не удалось прочитать ME-сеть: " + e));
+				}
+			});
+		}
+
+		@Override
+		public JsonObject nearbyContainers(String player) throws LiveException {
+			return submit(s -> {
+				ServerPlayer p = find(s, player);
+				try {
+					return NearbyContainers.scan(p);
+				} catch (Exception | LinkageError e) {
+					throw new Wrapped(new LiveException("не удалось осмотреть хранилища: " + e));
+				}
+			});
+		}
+
+		@Override
+		public int highlight(String player, List<String> positions) throws LiveException {
+			return submit(s -> {
+				ServerPlayer p = find(s, player);
+				List<BlockPos> blocks = new ArrayList<>();
+				for (String position : positions) {
+					String[] xyz = position.split(" ");
+					blocks.add(new BlockPos(Integer.parseInt(xyz[0]), Integer.parseInt(xyz[1]), Integer.parseInt(xyz[2])));
+				}
+				return Highlighter.highlight(p.serverLevel(), blocks);
+			});
+		}
+
+		private static ServerPlayer find(MinecraftServer s, String name) {
 			return s.getPlayerList().getPlayers().stream()
 					.filter(p -> p.getGameProfile().getName().equalsIgnoreCase(name))
-					.findFirst().orElse(null);
+					.findFirst()
+					.orElseThrow(() -> new Wrapped(new LiveException("игрок " + name + " не в сети")));
 		}
 
-		private JsonObject response(MinecraftServer s, JsonObject request) {
-			JsonObject response = new JsonObject();
-			response.addProperty("type", "response");
-			response.add("id", request.get("id"));
-			String method = request.has("method") ? request.get("method").getAsString() : "";
-			if (method.equals("online")) {
-				JsonArray players = new JsonArray();
-				s.getPlayerList().getPlayers().forEach(p -> players.add(p.getGameProfile().getName()));
-				JsonObject result = new JsonObject();
-				result.add("players", players);
-				result.addProperty("max", s.getPlayerList().getMaxPlayers());
-				response.add("result", result);
-			} else if (method.equals("highlight")) {
-				ServerPlayer player = findPlayer(s, request);
-				if (player == null) {
-					response.addProperty("error", "игрок не в сети");
-				} else {
-					List<BlockPos> positions = new ArrayList<>();
-					if (request.has("positions")) {
-						for (var element : request.getAsJsonArray("positions")) {
-							String[] xyz = element.getAsString().split(" ");
-							positions.add(new BlockPos(
-									Integer.parseInt(xyz[0]), Integer.parseInt(xyz[1]), Integer.parseInt(xyz[2])));
-						}
-					}
-					JsonObject result = new JsonObject();
-					result.addProperty("highlighted", Highlighter.highlight(player.serverLevel(), positions));
-					result.addProperty("seconds", 30);
-					response.add("result", result);
-				}
-			} else if (method.equals("nearby_containers")) {
-				ServerPlayer player = findPlayer(s, request);
-				if (player == null) {
-					response.addProperty("error", "игрок не в сети");
-				} else {
-					try {
-						response.add("result", NearbyContainers.scan(player));
-					} catch (Exception | LinkageError e) {
-						response.addProperty("error", "не удалось осмотреть хранилища: " + e);
-					}
-				}
-			} else if (method.equals("me_storage")) {
-				ServerPlayer player = findPlayer(s, request);
-				if (!FabricLoader.getInstance().isModLoaded("ae2")) {
-					response.addProperty("error", "Applied Energistics 2 не установлен");
-				} else if (player == null) {
-					response.addProperty("error", "игрок не в сети");
-				} else {
-					try {
-						response.add("result", Ae2Access.storage(player, gameAi.recentMeBlock(player.getUUID())));
-					} catch (Exception | LinkageError e) {
-						response.addProperty("error", "не удалось прочитать ME-сеть: " + e);
-					}
-				}
-			} else if (method.equals("inventory")) {
-				String name = request.has("player") ? request.get("player").getAsString() : "";
-				ServerPlayer player = s.getPlayerList().getPlayers().stream()
-						.filter(p -> p.getGameProfile().getName().equalsIgnoreCase(name))
-						.findFirst().orElse(null);
-				if (player == null) {
-					response.addProperty("error", "игрок " + name + " не в сети");
-				} else {
-					try {
-						response.add("result", InventoryExport.of(player));
-					} catch (Exception | LinkageError e) {
-						response.addProperty("error", "не удалось прочитать инвентарь: " + e);
-					}
-				}
-			} else {
-				response.addProperty("error", "unknown method: " + method);
+		private static final class Wrapped extends RuntimeException {
+			Wrapped(LiveException cause) {
+				super(cause);
 			}
-			return response;
 		}
-	}
 
-	private static JsonObject event(String name) {
-		JsonObject json = new JsonObject();
-		json.addProperty("type", "event");
-		json.addProperty("event", name);
-		json.addProperty("ts", System.currentTimeMillis());
-		return json;
-	}
-
-	private static JsonObject playerEvent(String name, ServerPlayer player) {
-		JsonObject json = event(name);
-		json.addProperty("player", player.getGameProfile().getName());
-		json.addProperty("uuid", player.getUUID().toString());
-		return json;
+		private static <T> T submit(Function<MinecraftServer, T> task) throws LiveException {
+			MinecraftServer s = server;
+			if (s == null) {
+				throw new LiveException("сервер не запущен");
+			}
+			try {
+				return s.submit(() -> task.apply(s)).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+			} catch (ExecutionException e) {
+				Throwable cause = e.getCause();
+				if (cause instanceof Wrapped w) {
+					throw (LiveException) w.getCause();
+				}
+				throw new LiveException("ошибка сервера: " + cause);
+			} catch (TimeoutException e) {
+				throw new LiveException("сервер не ответил");
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				throw new LiveException("прервано");
+			}
+		}
 	}
 }

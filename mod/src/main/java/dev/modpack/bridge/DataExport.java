@@ -72,7 +72,7 @@ public final class DataExport {
 				write(dir.resolve("tags.json"), tags);
 				write(dir.resolve("recipes.json"), recipes);
 				write(dir.resolve("mods.json"), mods);
-				// meta — последним: brain по нему понимает, что выгрузка целиком готова.
+				// meta — последним: по нему индекс понимает, что выгрузка целиком готова.
 				write(dir.resolve("meta.json"), meta);
 				LOG.info("exported {} items, {} recipes ({} failed), {} mods to {} (collect {} ms)",
 						items.size(), recipes.size(), failedCount, mods.size(), dir, collectMs);
