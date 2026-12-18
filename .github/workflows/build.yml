@@ -1,0 +1,77 @@
+# Сборка мода на GitHub Actions (для публичного репозитория бесплатно).
+#
+# - push в main и pull request: собрать оба jar, прогнать тесты, приложить jar как артефакты запуска;
+# - тег v<версия> (например v0.9.1): то же самое плюс GitHub Release с обоими jar.
+#   Тег обязан совпадать с mod_version в mod/gradle.properties, иначе сборка падает.
+#
+# Выпуск новой версии: поднять mod_version → закоммитить → git tag v<версия> && git push --tags.
+# Сервер потом качает jar из релиза, канал с домашнего ПК не нужен.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mod
+    steps:
+      - uses: actions/checkout@v4
+
+      # JDK для запуска Gradle; JDK 25 для демона (требование Loom) Gradle скачает сам через foojay-resolver.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: Проверить, что тег совпадает с mod_version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n 's/^mod_version=//p' gradle.properties | tr -d '\r')
+          tag=${GITHUB_REF_NAME#v}
+          if [ "$version" != "$tag" ]; then
+            echo "::error::тег v$tag, а mod_version=$version в mod/gradle.properties" >&2
+            exit 1
+          fi
+
+      - name: Собрать и прогнать тесты
+        run: ./gradlew build --no-daemon --console=plain
+
+      - name: Собрать jar в одну папку
+        run: |
+          mkdir -p ../dist
+          cp fabric/build/libs/modpack-bridge-fabric-*.jar forge/build/libs/modpack-bridge-forge-*.jar ../dist/
+          rm -f ../dist/*-dev-shadow.jar ../dist/*-sources.jar
+          (cd ../dist && sha256sum *.jar > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modpack-bridge-${{ github.sha }}
+          path: dist/*
+          retention-days: 14
+
+      - name: Опубликовать GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" *.jar SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --title "Mod ${GITHUB_REF_NAME#v}" --generate-notes

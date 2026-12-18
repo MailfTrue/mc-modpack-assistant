@@ -42,7 +42,13 @@ public final class FileAccess {
 		}
 		Path resolved;
 		try {
-			Path path = Path.of(raw.strip());
+			String text = raw.strip();
+			// Путь с буквой диска (C:/...) на Linux Path.of считает относительным, и «C:/Windows» стал бы
+			// подпапкой сервера; это заведомо чужой абсолютный путь. На Windows его разбирает сам Path.of.
+			if (java.io.File.separatorChar == '/' && text.matches("^[A-Za-z]:([/\\\\].*)?$")) {
+				return "доступна только папка сервера " + serverDir;
+			}
+			Path path = Path.of(text);
 			resolved = (path.isAbsolute() ? path : serverDir.resolve(path)).toAbsolutePath().normalize();
 		} catch (RuntimeException e) {
 			return "некорректный путь";
