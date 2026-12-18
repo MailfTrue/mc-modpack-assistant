@@ -1,0 +1,36 @@
+modLoader = "javafml"
+loaderVersion = "[47,)"
+license = "MIT"
+
+[[mods]]
+modId = "modpack_bridge"
+version = "${version}"
+displayName = "Modpack Bridge"
+authors = "mailf0"
+description = '''
+Серверный мост между Minecraft и Telegram/ИИ-помощником. На клиенте не нужен.
+'''
+# Только сервер: клиентам ставить не нужно.
+displayTest = "IGNORE_SERVER_VERSION"
+
+[[dependencies.modpack_bridge]]
+modId = "forge"
+mandatory = true
+versionRange = "[47,)"
+ordering = "NONE"
+side = "SERVER"
+
+[[dependencies.modpack_bridge]]
+modId = "minecraft"
+mandatory = true
+versionRange = "[1.20.1,1.20.2)"
+ordering = "NONE"
+side = "SERVER"
+
+# Kotlin нужен Anthropic Java SDK; на Forge его даёт Kotlin for Forge (есть в Better MC и многих сборках).
+[[dependencies.modpack_bridge]]
+modId = "kotlinforforge"
+mandatory = true
+versionRange = "[4.10,)"
+ordering = "NONE"
+side = "SERVER"

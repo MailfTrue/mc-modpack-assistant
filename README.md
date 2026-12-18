@@ -1,13 +1,13 @@
 # Minecraft Modpack Assistant
 
-ИИ-помощник по модпаку и мост между сервером Minecraft (Fabric 1.20.1) и Telegram — **один серверный мод,
+ИИ-помощник по модпаку и мост между сервером Minecraft 1.20.1 (Fabric или Forge) и Telegram — **один серверный мод,
 без внешних сервисов**. Ставится на любой хостинг, куда можно положить jar и конфиг (Pterodactyl и подобные:
 Zenix.sg, Aternos-подобные панели с доступом по SFTP). Python, ssh и отдельный процесс не нужны.
 
 Под конкретную сборку ничего не зашито: название и заметки о ней задаются в конфиге (`llm.packName`,
 `llm.packNotes`), версию игры, моды, рецепты и квесты мод узнаёт сам из работающего сервера.
 
-- **`mod/`** — серверный Fabric-мод: ИИ (Claude API напрямую, [Anthropic Java SDK](https://github.com/anthropics/anthropic-sdk-java)),
+- **`mod/`** — серверный мод для Fabric и Forge (две сборки из одного кода): ИИ (Claude API напрямую, [Anthropic Java SDK](https://github.com/anthropics/anthropic-sdk-java)),
   Telegram-бот (long polling на `java.net.http`), индекс знаний о сборке в памяти. Игрокам ставить не нужно.
 - **`brain/`, `deploy/`, `start-brain.bat`** — **устарели** (старая схема с Python-сервисом и подпиской Claude Code),
   см. [Устаревшее](#устаревшее).
@@ -35,7 +35,7 @@ Zenix.sg, Aternos-подобные панели с доступом по SFTP). 
 ## Как это работает
 
 ```
-┌─ Minecraft-сервер (Fabric) ─ один jar ──────────────────────────────┐
+┌─ Minecraft-сервер (Fabric/Forge) ─ один jar ────────────────────────┐
 │ /ai, события, чат ──► Assistant (рабочие потоки) ──► Claude API      │
 │ индекс сборки (в памяти) ◄── выгрузка предметов/рецептов при старте │
 │ Telegram-бот (long polling) ◄──► группа в Telegram                   │
@@ -47,15 +47,21 @@ Zenix.sg, Aternos-подобные панели с доступом по SFTP). 
 
 ## Установка
 
-Нужны сервер Fabric 1.20.1 с Fabric API и ключ Claude API.
+Нужны сервер Minecraft 1.20.1 и ключ Claude API. Загрузчик — любой из двух, у каждого свой jar:
+
+| Сервер | Jar | Что ещё нужно на сервере |
+|---|---|---|
+| Fabric (например, Better MC [FABRIC] BMC2) | `modpack-bridge-fabric-<версия>.jar` | Fabric API |
+| Forge 47.x (например, Better MC [FORGE] BMC4) | `modpack-bridge-forge-<версия>.jar` | [Kotlin for Forge](https://www.curseforge.com/minecraft/mc-mods/kotlin-for-forge) 4.10+ (в Better MC уже есть) |
 
 1. **Ключ API.** [console.anthropic.com](https://console.anthropic.com/) → API Keys → создать ключ, пополнить баланс.
    Оплата по факту использования (см. [Стоимость](#стоимость)).
 2. **Telegram.** В [@BotFather](https://t.me/BotFather): `/newbot` → токен; `/setprivacy` → **Disable**.
    Создать группу, добавить бота и дать ему право закреплять сообщения.
-3. **Мод.** Взять `modpack-bridge-<версия>.jar` из [Releases](../../releases) или собрать: `cd mod` →
-   `.\gradlew.bat build` → `mod/build/libs/`. Положить в `mods/` сервера. Jar большой (~55 МБ): внутри едут
-   Anthropic SDK и его библиотеки (Fabric Loader сам убирает дубликаты с другими модами, например Kotlin).
+3. **Мод.** Взять jar под свой загрузчик из [Releases](../../releases) или собрать: `cd mod` →
+   `.\gradlew.bat build` → `mod/fabric/build/libs/` и `mod/forge/build/libs/`. Положить в `mods/` сервера.
+   Jar большой (~50 МБ): внутри едут Anthropic SDK и его библиотеки (jar-in-jar; загрузчик сам убирает
+   дубликаты с другими модами). На Forge Kotlin не вшит — его даёт Kotlin for Forge.
 4. **Запустить сервер один раз** — мод создаст `config/modpack-bridge.json`. Остановить и заполнить:
 
 ```jsonc
@@ -130,13 +136,22 @@ Zenix.sg, Aternos-подобные панели с доступом по SFTP). 
 
 ```powershell
 cd mod
-.\gradlew.bat build        # + тесты (JUnit: SNBT и квесты, индекс, форматирование Telegram, лимиты, доступ к файлам)
-.\gradlew.bat runServer    # тестовый сервер в mod/run (свой конфиг в mod/run/config)
+.\gradlew.bat build                # оба jar + тесты (JUnit: SNBT и квесты, индекс, Telegram, лимиты, доступ к файлам)
+.\gradlew.bat :fabric:runServer    # тестовый сервер Fabric в mod/fabric/run
+.\gradlew.bat :forge:runServer     # тестовый сервер Forge в mod/forge/run
 ```
 
-Для сборки Gradle сам скачает JDK 25 в свой кэш (этого требует Fabric Loom); мод собирается под Java 17.
+Для сборки Gradle сам скачает JDK 25 в свой кэш (этого требует Loom); мод собирается под Java 17. Сборка —
+[Architectury Loom](https://github.com/architectury/architectury-loom), маппинги Mojang, три модуля:
 
-Структура кода (`mod/src/main/java/dev/modpack/bridge/`):
+- `common/` — весь код мода: ИИ, Telegram, индекс, игровая логика на классах Minecraft. Ничего не знает
+  о загрузчике, кроме интерфейса `Platform` (пути, список модов, хранилища блоков) и методов `ModpackBridge.on*`,
+  в которые загрузчик передаёт события сервера.
+- `fabric/` — `FabricBridge` (события Fabric API), `FabricPlatform` (Fabric Loader, Transfer API), миксин
+  достижений.
+- `forge/` — `ForgeBridge` (события `MinecraftForge.EVENT_BUS`), `ForgePlatform` (FML, `IItemHandler`).
+
+Структура общего кода (`mod/common/src/main/java/dev/modpack/bridge/`):
 
 - `llm/` — `LlmProvider` (интерфейс бэкенда), `AnthropicProvider` (Claude API: ручной цикл tool use, адаптивное
   мышление, effort, web_search/web_fetch, кэширование промпта, fallbacks), `Assistant` (очередь и таймауты),

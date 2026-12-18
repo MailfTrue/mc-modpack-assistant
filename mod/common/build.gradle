@@ -1,0 +1,39 @@
+// Общий код: компилируется против ванильного Minecraft (маппинги Mojang), без классов загрузчиков.
+// Его классы попадают внутрь jar модулей fabric и forge (см. shadowBundle там).
+architectury {
+	common(rootProject.enabled_platforms.split(','))
+}
+
+dependencies {
+	// Только для компиляции: @Environment в классах Minecraft и типы Fabric API в сигнатурах AE2 (сборка AE2 под Fabric).
+	// Сам код common их не использует — проверка ниже (checkNoLoaderApi).
+	modCompileOnly "net.fabricmc:fabric-loader:${rootProject.loader_version}"
+	modCompileOnly "net.fabricmc.fabric-api:fabric-api:${rootProject.fabric_api_version}"
+	modCompileOnly("appeng:appliedenergistics2-fabric:${rootProject.ae2_version}") { transitive = false }
+
+	// Anthropic Java SDK: прямые вызовы Claude API. Внутрь jar его кладут модули загрузчиков.
+	implementation("com.anthropic:anthropic-java:${rootProject.anthropic_sdk_version}") {
+		// Логгер уже есть в Minecraft; второй экземпляр на classpath ломает slf4j.
+		exclude group: 'org.slf4j'
+	}
+
+	testImplementation "org.junit.jupiter:junit-jupiter:5.12.2"
+	testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+}
+
+test {
+	useJUnitPlatform()
+}
+
+// Общий код не должен звать API загрузчиков напрямую (иначе другой jar упадёт на сервере): только через Platform.
+def checkNoLoaderApi = tasks.register('checkNoLoaderApi') {
+	def sources = fileTree('src/main/java') { include '**/*.java' }
+	inputs.files(sources)
+	doLast {
+		def bad = sources.files.findAll { it.text =~ /import\s+net\.(fabricmc|minecraftforge)\./ }
+		if (!bad.isEmpty()) {
+			throw new GradleException("API загрузчика в common: ${bad*.name}")
+		}
+	}
+}
+tasks.named('check') { dependsOn checkNoLoaderApi }

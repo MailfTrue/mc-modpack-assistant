@@ -19,7 +19,7 @@ import java.util.Set;
 public record PackInfo(String name, String notes, String minecraft, String loader, int modCount, boolean questsTranslated) {
 	public static final String EXPORT_DIR = "modpack-bridge/export";
 	public static final String QUESTS_ORIGINAL_DIR = "modpack-bridge/quests-original/quests";
-	private static final Set<String> BUILTIN = Set.of("minecraft", "java", "fabricloader", "quilt_loader", "fabric-api");
+	private static final Set<String> BUILTIN = Set.of("minecraft", "java", "fabricloader", "quilt_loader", "fabric-api", "forge", "neoforge");
 
 	public PackInfo {
 		name = name == null ? "" : name.strip();
@@ -46,7 +46,9 @@ public record PackInfo(String name, String notes, String minecraft, String loade
 				ids.put(id, mod.has("version") ? mod.get("version").getAsString() : "");
 			}
 			minecraft = ids.getOrDefault("minecraft", "");
-			loader = ids.containsKey("fabricloader") ? "Fabric" : ids.containsKey("quilt_loader") ? "Quilt" : "";
+			// Forge — первым: с Sinytra Connector в списке модов Forge есть и fabricloader.
+			loader = ids.containsKey("neoforge") ? "NeoForge" : ids.containsKey("forge") ? "Forge"
+					: ids.containsKey("fabricloader") ? "Fabric" : ids.containsKey("quilt_loader") ? "Quilt" : "";
 			for (String id : ids.keySet()) {
 				if (!BUILTIN.contains(id) && !id.startsWith("fabric-")) {
 					modCount++;

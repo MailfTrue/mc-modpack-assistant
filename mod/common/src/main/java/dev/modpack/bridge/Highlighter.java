@@ -3,8 +3,6 @@ package dev.modpack.bridge;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.FloatTag;
@@ -34,23 +32,24 @@ public final class Highlighter {
 	private Highlighter() {
 	}
 
-	public static void register() {
-		ServerTickEvents.END_SERVER_TICK.register(server -> {
-			tick++;
-			for (Iterator<Active> it = ACTIVE.iterator(); it.hasNext(); ) {
-				Active active = it.next();
-				if (active.expiresAt() <= tick || active.entity().isRemoved()) {
-					active.entity().discard();
-					it.remove();
-				}
+	/** Конец серверного тика (серверный поток). */
+	public static void tick() {
+		tick++;
+		for (Iterator<Active> it = ACTIVE.iterator(); it.hasNext(); ) {
+			Active active = it.next();
+			if (active.expiresAt() <= tick || active.entity().isRemoved()) {
+				active.entity().discard();
+				it.remove();
 			}
-		});
-		// Остатки после остановки сервера (сущности сохранились вместе с чанком) — убираем при загрузке.
-		ServerEntityEvents.ENTITY_LOAD.register((entity, level) -> {
-			if (entity.getTags().contains(TAG) && ACTIVE.stream().noneMatch(a -> a.entity() == entity)) {
-				entity.discard();
-			}
-		});
+		}
+	}
+
+	/**
+	 * Остаток подсветки после остановки сервера (сущность сохранилась вместе с чанком): загрузчик
+	 * не пускает её в мир (Fabric — discard, Forge — отмена события).
+	 */
+	public static boolean isLeftover(Entity entity) {
+		return entity.getTags().contains(TAG) && ACTIVE.stream().noneMatch(a -> a.entity() == entity);
 	}
 
 	/** Подсветить блоки на 30 секунд. Возвращает, сколько подсвечено. Серверный поток. */
@@ -79,7 +78,7 @@ public final class Highlighter {
 			display.load(tag);
 			display.setPos(pos.getX(), pos.getY(), pos.getZ());
 			display.addTag(TAG);
-			// В список — до добавления в мир: ENTITY_LOAD срабатывает сразу и иначе принял бы её за остаток.
+			// В список — до добавления в мир: загрузка сущности срабатывает сразу и иначе принял бы её за остаток.
 			Active active = new Active(display, tick + DURATION_TICKS);
 			ACTIVE.add(active);
 			if (level.addFreshEntity(display)) {

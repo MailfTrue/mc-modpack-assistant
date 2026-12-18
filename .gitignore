@@ -9,6 +9,9 @@ __pycache__/
 # Gradle / мод
 mod/.gradle/
 mod/build/
+mod/*/build/
+mod/*/.gradle/
+mod/*/run/
 mod/run/
 mod/.idea/
 *.iml
@@ -21,3 +24,4 @@ deploy/deploy.env
 
 # Логи тестового сервера
 mod/logs/
+mod/*/logs/

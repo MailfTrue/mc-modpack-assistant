@@ -27,25 +27,28 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
-import net.fabricmc.api.DedicatedServerModInitializer;
-import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
-import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
-import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
-import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
-import net.fabricmc.loader.api.FabricLoader;
+import com.mojang.brigadier.CommandDispatcher;
+import net.minecraft.advancements.Advancement;
 import net.minecraft.advancements.DisplayInfo;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.level.GameRules;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * Серверный мод: ИИ-помощник (/ai в игре, Claude API напрямую), Telegram-бот (вопросы, события сервера,
  * мост чата) и индекс знаний о сборке — всё в одном jar, без внешних сервисов. Клиентам ставить не нужно.
+ *
+ * <p>Общее ядро для Fabric и Forge: модули загрузчиков (FabricBridge, ForgeBridge) вызывают {@link #init} на выделенном
+ * сервере, а потом передают сюда события сервера через методы on*.
  */
-public final class ModpackBridge implements DedicatedServerModInitializer {
+public final class ModpackBridge {
 	public static final String MOD_ID = "modpack_bridge";
 	private static final Logger LOG = LoggerFactory.getLogger(MOD_ID);
 
@@ -58,19 +61,29 @@ public final class ModpackBridge implements DedicatedServerModInitializer {
 	private static volatile Prompts prompts;
 	private static volatile MinecraftServer server;
 	private static Path serverDir;
+	private static Platform platform;
 
-	@Override
-	public void onInitializeServer() {
-		Path path = FabricLoader.getInstance().getConfigDir().resolve("modpack-bridge.json");
+	private ModpackBridge() {
+	}
+
+	/** API загрузчика; null до {@link #init}. */
+	public static Platform platform() {
+		return platform;
+	}
+
+	/** Запуск на выделенном сервере. false — мост выключен (не прочитался конфиг): события можно не подключать. */
+	public static boolean init(Platform loader) {
+		platform = loader;
+		Path path = loader.configDir().resolve("modpack-bridge.json");
 		try {
 			config = BridgeConfig.loadOrCreate(path);
 		} catch (Exception e) {
 			LOG.error("bridge disabled: cannot read {}: {}", path, e.getMessage());
-			return;
+			config = null;
+			return false;
 		}
-		String version = FabricLoader.getInstance().getModContainer(MOD_ID)
-				.map(c -> c.getMetadata().getVersion().getFriendlyString()).orElse("?");
-		serverDir = FabricLoader.getInstance().getGameDir().toAbsolutePath().normalize();
+		String version = loader.modVersion(MOD_ID);
+		serverDir = loader.gameDir().toAbsolutePath().normalize();
 		knowledge = new KnowledgeIndex(serverDir);
 		prompts = new Prompts(PackInfo.detect(serverDir, config.llm.packName, config.llm.packNotes));
 		LiveServer live = new ServerLive();
@@ -100,13 +113,10 @@ public final class ModpackBridge implements DedicatedServerModInitializer {
 				new DailyLimit(config.llm.questionsPerUserPerDay),
 				telegram == null ? null : (player, q, answer, session) -> telegram.mirrorGameQuestion(player, q, answer, session));
 		gameAi = new GameAi(questions, assistant == null ? Runnable::run : assistant.executor(), knowledge);
-
-		CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> gameAi.register(dispatcher));
-		registerEvents();
-		Highlighter.register();
-		LOG.info("Modpack Bridge {} started: ИИ {}, Telegram {}", version,
+		LOG.info("Modpack Bridge {} ({}) started: ИИ {}, Telegram {}", version, loader.name(),
 				assistant == null ? "выключен (нет llm.apiKey)" : assistant.model(),
 				telegram == null ? "выключен" : "включён");
+		return true;
 	}
 
 	/** null — ключа нет: /ai и бот отвечают, что ИИ не настроен. Ключ в логи не попадает. */
@@ -132,83 +142,132 @@ public final class ModpackBridge implements DedicatedServerModInitializer {
 				config.llm.maxParallel);
 	}
 
-	private static void registerEvents() {
-		BridgeConfig.Events events = config.events;
-
-		ServerLifecycleEvents.SERVER_STARTING.register(s -> {
-			server = s;
-			gameAi.setServer(s);
-			if (telegram != null) {
-				telegram.start();
-			}
-			if (status != null) {
-				background("modpack-bridge-status-start", () -> status.start());
-			}
-		});
-		ServerLifecycleEvents.SERVER_STARTED.register(s -> {
-			if (events.server) {
-				notify(Events.Event.of("server_started"));
-			}
-			if (status != null) {
-				status.onEvent("server_started");
-			}
-			if (config.export) {
-				exportData(s);
-			} else {
-				background("modpack-bridge-index", ModpackBridge::rebuildIndex);
-			}
-		});
-		ServerLifecycleEvents.END_DATA_PACK_RELOAD.register((s, resources, success) -> {
-			if (success && config.export) {
-				exportData(s);
-			}
-		});
-		ServerLifecycleEvents.SERVER_STOPPING.register(s -> {
-			if (events.server) {
-				notify(Events.Event.of("server_stopping"));
-			}
-			if (status != null) {
-				status.onEvent("server_stopping");
-			}
-		});
-		ServerLifecycleEvents.SERVER_STOPPED.register(s -> shutdown());
-
-		ServerPlayConnectionEvents.JOIN.register((handler, sender, s) -> {
-			if (events.joinLeave) {
-				notify(Events.Event.player("join", handler.getPlayer().getGameProfile().getName()));
-			}
-			if (status != null) {
-				status.onEvent("join");
-			}
-		});
-		ServerPlayConnectionEvents.DISCONNECT.register((handler, s) -> {
-			if (events.joinLeave) {
-				notify(Events.Event.player("leave", handler.getPlayer().getGameProfile().getName()));
-			}
-			if (status != null) {
-				status.onEvent("leave");
-			}
-		});
-		ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
-			if (events.death && entity instanceof ServerPlayer player) {
-				notify(Events.Event.death(player.getGameProfile().getName(),
-						source.getLocalizedDeathMessage(player).getString()));
-			}
-		});
-		ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) -> {
-			if (events.chat) {
-				notify(Events.Event.chat(sender.getGameProfile().getName(), message.decoratedContent().getString()));
-			}
-		});
+	/** Команды /ai и /ai_book. Загрузчик вызывает при регистрации команд (после {@link #init}). */
+	public static void registerCommands(CommandDispatcher<CommandSourceStack> dispatcher) {
+		if (gameAi != null) {
+			gameAi.register(dispatcher);
+		}
 	}
 
-	/** Вызывается из миксина, когда игрок впервые получил достижение. */
-	public static void onAdvancement(ServerPlayer player, DisplayInfo display) {
+	public static void onServerStarting(MinecraftServer s) {
+		if (config == null) {
+			return;
+		}
+		server = s;
+		gameAi.setServer(s);
+		if (telegram != null) {
+			telegram.start();
+		}
+		if (status != null) {
+			background("modpack-bridge-status-start", () -> status.start());
+		}
+	}
+
+	public static void onServerStarted(MinecraftServer s) {
+		if (config == null) {
+			return;
+		}
+		if (config.events.server) {
+			notify(Events.Event.of("server_started"));
+		}
+		if (status != null) {
+			status.onEvent("server_started");
+		}
+		if (config.export) {
+			exportData(s);
+		} else {
+			background("modpack-bridge-index", ModpackBridge::rebuildIndex);
+		}
+	}
+
+	/** После /reload: рецепты и теги могли поменяться — выгрузка заново. */
+	public static void onDataPackReload(MinecraftServer s, boolean success) {
+		if (config != null && success && config.export) {
+			exportData(s);
+		}
+	}
+
+	public static void onServerStopping(MinecraftServer s) {
+		if (config == null) {
+			return;
+		}
+		if (config.events.server) {
+			notify(Events.Event.of("server_stopping"));
+		}
+		if (status != null) {
+			status.onEvent("server_stopping");
+		}
+	}
+
+	public static void onServerStopped(MinecraftServer s) {
+		if (config != null) {
+			shutdown();
+		}
+	}
+
+	public static void onPlayerJoin(ServerPlayer player) {
+		if (config == null) {
+			return;
+		}
+		if (config.events.joinLeave) {
+			notify(Events.Event.player("join", player.getGameProfile().getName()));
+		}
+		if (status != null) {
+			status.onEvent("join");
+		}
+	}
+
+	public static void onPlayerLeave(ServerPlayer player) {
+		if (config == null) {
+			return;
+		}
+		if (config.events.joinLeave) {
+			notify(Events.Event.player("leave", player.getGameProfile().getName()));
+		}
+		if (status != null) {
+			status.onEvent("leave");
+		}
+	}
+
+	public static void onDeath(LivingEntity entity, DamageSource source) {
+		if (config != null && config.events.death && entity instanceof ServerPlayer player) {
+			notify(Events.Event.death(player.getGameProfile().getName(),
+					source.getLocalizedDeathMessage(player).getString()));
+		}
+	}
+
+	/** Сообщение игрока в общий чат (текст уже без форматирования). */
+	public static void onChat(ServerPlayer sender, String text) {
+		if (config != null && config.events.chat) {
+			notify(Events.Event.chat(sender.getGameProfile().getName(), text));
+		}
+	}
+
+	/**
+	 * Игрок только что завершил достижение. Как ванилла, объявляем только те, что пишутся в чат
+	 * (без рецептов и скрытых служебных) и только при включённом announceAdvancements.
+	 */
+	public static void onAdvancement(ServerPlayer player, Advancement advancement) {
 		if (config == null || !config.events.advancement) {
+			return;
+		}
+		DisplayInfo display = advancement.getDisplay();
+		if (display == null || !display.shouldAnnounceChat()
+				|| !player.level().getGameRules().getBoolean(GameRules.RULE_ANNOUNCE_ADVANCEMENTS)) {
 			return;
 		}
 		notify(Events.Event.advancement(player.getGameProfile().getName(), display.getTitle().getString(),
 				display.getDescription().getString(), display.getFrame().getName()));
+	}
+
+	/** Конец серверного тика: снятие подсветки по таймеру. */
+	public static void onServerTick(MinecraftServer s) {
+		Highlighter.tick();
+	}
+
+	/** Сущность загружается в мир. true — это остаток подсветки с прошлого запуска: загрузчик должен её убрать. */
+	public static boolean isLeftoverEntity(Entity entity) {
+		return Highlighter.isLeftover(entity);
 	}
 
 	private static void notify(Events.Event event) {
@@ -316,7 +375,7 @@ public final class ModpackBridge implements DedicatedServerModInitializer {
 
 		@Override
 		public JsonObject meStorage(String player) throws LiveException {
-			if (!FabricLoader.getInstance().isModLoaded("ae2")) {
+			if (!platform.isModLoaded("ae2")) {
 				throw new LiveException("Applied Energistics 2 не установлен");
 			}
 			return submit(s -> {

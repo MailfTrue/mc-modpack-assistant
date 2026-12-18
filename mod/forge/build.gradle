@@ -1,0 +1,82 @@
+plugins {
+	id 'com.gradleup.shadow'
+}
+
+architectury {
+	platformSetupLoomIde()
+	forge()
+}
+
+configurations {
+	common {
+		canBeResolved = true
+		canBeConsumed = false
+	}
+	compileClasspath.extendsFrom common
+	runtimeClasspath.extendsFrom common
+	developmentForge.extendsFrom common
+
+	// Классы модуля common, вшиваемые в jar.
+	shadowBundle {
+		canBeResolved = true
+		canBeConsumed = false
+	}
+
+	// Anthropic SDK и его библиотеки — вшиваются прямо в jar мода (shadow), а не вложенными jar (Jar-in-Jar), как на Fabric.
+	// Почему: jar-ы SDK — именованные модули Java с `requires kotlin.reflect`/`kotlin.stdlib`, а на Forge Kotlin даёт
+	// Kotlin for Forge под своим именем модуля; положить рядом свой Kotlin нельзя — те же пакеты в двух модулях
+	// модульная система Forge не пускает. Вшитые классы без module-info видят Kotlin из Kotlin for Forge.
+	bundled {
+		canBeResolved = true
+		canBeConsumed = false
+	}
+	implementation.extendsFrom bundled
+	forgeRuntimeLibrary.extendsFrom bundled
+}
+
+dependencies {
+	forge "net.minecraftforge:forge:${rootProject.minecraft_version}-${rootProject.forge_version}"
+
+	common(project(path: ':common', configuration: 'namedElements')) { transitive = false }
+	shadowBundle project(path: ':common', configuration: 'transformProductionForge')
+
+	bundled("com.anthropic:anthropic-java:${rootProject.anthropic_sdk_version}") {
+		exclude group: 'org.slf4j'
+		// Kotlin берётся из Kotlin for Forge (обязательная зависимость в mods.toml).
+		exclude group: 'org.jetbrains.kotlin'
+		// Только аннотации для компилятора.
+		exclude group: 'org.jetbrains', module: 'annotations'
+	}
+}
+
+processResources {
+	def version = project.version
+	inputs.property 'version', version
+	filesMatching('META-INF/mods.toml') {
+		expand 'version': version
+	}
+}
+
+shadowJar {
+	configurations = [project.configurations.shadowBundle, project.configurations.bundled]
+	archiveClassifier = 'dev-shadow'
+	// Модульные описания библиотек сделали бы jar мода «модулем» с чужими requires.
+	exclude 'module-info.class', 'META-INF/versions/*/module-info.class'
+	exclude 'META-INF/maven/**', 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA'
+	mergeServiceFiles()
+	// Свои копии популярных библиотек — в свой пакет, чтобы не столкнуться с такими же в других модах.
+	// com.anthropic и kotlin не переносим: Kotlin-рефлексия (jackson-module-kotlin) ищет классы SDK по исходным именам.
+	def shaded = 'dev.modpack.bridge.shaded'
+	relocate 'okhttp3', "${shaded}.okhttp3"
+	relocate 'okio', "${shaded}.okio"
+	relocate 'com.fasterxml.jackson', "${shaded}.jackson"
+	relocate 'com.fasterxml.classmate', "${shaded}.classmate"
+	relocate 'io.opentelemetry', "${shaded}.opentelemetry"
+	relocate 'com.github.victools', "${shaded}.victools"
+	relocate 'io.swagger', "${shaded}.swagger"
+	relocate 'com.google.errorprone', "${shaded}.errorprone"
+}
+
+remapJar {
+	input.set shadowJar.archiveFile
+}
