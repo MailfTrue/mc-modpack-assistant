@@ -9,6 +9,9 @@ import dev.modpack.bridge.llm.DailyLimit;
 import dev.modpack.bridge.llm.LlmAnswer;
 import dev.modpack.bridge.llm.LlmImage;
 import dev.modpack.bridge.llm.SessionStore;
+import dev.modpack.bridge.notify.Notifier;
+import dev.modpack.bridge.notify.ServerEvent;
+import dev.modpack.bridge.notify.StatusBoard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,7 +33,7 @@ import java.util.function.Supplier;
  * Telegram-бот на long polling: вопросы к ИИ, события сервера и мост чата Telegram ↔ игра.
  * Опрос — в своём потоке; отправка событий — через очередь (порядок сохраняется); ответы ИИ — из рабочих потоков LLM.
  */
-public final class TelegramBot {
+public final class TelegramBot implements Notifier {
 	private static final Logger LOG = LoggerFactory.getLogger("modpack-bridge/telegram");
 	/** Пауза между частями длинного ответа и повторы отправки (лимит частоты Telegram, разовые сбои сети). */
 	static long chunkPauseMillis = 400;
@@ -68,6 +71,8 @@ public final class TelegramBot {
 	private volatile boolean running;
 	private volatile long meId;
 	private volatile String meUsername = "";
+	/** Закреплённое сообщение со статусом в чате событий; null — не ведём. */
+	private volatile StatusBoard status;
 
 	public TelegramBot(TelegramApi api, Assistant assistant, Supplier<String> systemPrompt, Settings settings,
 			LiveServer live, BiConsumer<String, String> relayToGame) {
@@ -88,14 +93,41 @@ public final class TelegramBot {
 		return t;
 	}
 
+	/** Статус сервера (см. {@link TelegramStatus}): бот запускает и останавливает его вместе с собой. */
+	public TelegramBot withStatus(StatusBoard board) {
+		this.status = board;
+		return this;
+	}
+
+	@Override
+	public String name() {
+		return "Telegram";
+	}
+
+	@Override
 	public void start() {
 		running = true;
 		poller = daemon(this::pollLoop, "modpack-bridge-telegram-poll");
 		poller.start();
+		StatusBoard board = status;
+		if (board != null) {
+			daemon(board::start, "modpack-bridge-status-start").start();
+		}
 	}
 
+	@Override
 	public void stop() {
 		running = false;
+		StatusBoard board = status;
+		if (board != null) {
+			Thread t = daemon(() -> board.stop(true), "modpack-bridge-status-stop");
+			t.start();
+			try {
+				t.join(5000);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+		}
 		Thread p = poller;
 		if (p != null) {
 			p.interrupt();
@@ -138,7 +170,20 @@ public final class TelegramBot {
 		}
 	}
 
+	@Override
+	public void onEvent(ServerEvent event, boolean announce) {
+		if (announce) {
+			// События сервера — со звуком; ответы бота — без.
+			notify(Events.format(event), false);
+		}
+		StatusBoard board = status;
+		if (board != null) {
+			board.onEvent(event.kind());
+		}
+	}
+
 	/** Копия вопроса /ai из игры и ответа на него (асинхронно). */
+	@Override
 	public void mirrorGameQuestion(String player, String question, String answer, String sessionId) {
 		if (settings.eventsChatId() == null) {
 			return;

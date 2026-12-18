@@ -11,7 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * config/modpack-bridge.json — единственный конфиг: ключ API, Telegram, события.
+ * config/modpack-bridge.json — единственный конфиг: ключ API, Telegram, Discord, события.
  * Создаётся при первом запуске и перезаписывается при каждом старте (так появляются новые поля).
  * Закрыт от чтения ИИ: здесь секреты.
  */
@@ -20,6 +20,7 @@ public final class BridgeConfig {
 
 	public Llm llm = new Llm();
 	public Telegram telegram = new Telegram();
+	public Discord discord = new Discord();
 	public Events events = new Events();
 	/** Выгружать предметы и рецепты для ИИ при старте сервера и после /reload (нужно для инструментов pack). */
 	public boolean export = true;
@@ -41,13 +42,41 @@ public final class BridgeConfig {
 		}
 	}
 
-	/** Закреплённое сообщение со статусом сервера в чате событий; бот его обновляет. */
+	/** Сообщение со статусом сервера (Telegram — в чате событий, Discord — в канале status); бот его обновляет. */
 	public static final class Status {
+		/** Telegram: вести ли статус вообще (сообщение закрепляется). Discord: закреплять ли сообщение. */
 		public boolean pinned = true;
 		/** Адрес для подключения, показывается в сообщении. */
 		public String address = "";
 		/** Ссылка для кнопки «Открыть панель»; пусто — без кнопки. */
 		public String panelUrl = "";
+	}
+
+	/**
+	 * Discord-бот: потоки сообщений идут в разные каналы. Любой id канала можно оставить пустым — поток выключен.
+	 * Id канала: в Discord включить «Режим разработчика» (Настройки → Расширенные), правый клик по каналу →
+	 * «Копировать ID канала».
+	 */
+	public static final class Discord {
+		/** Токен бота из Discord Developer Portal (Bot → Reset Token); пусто — Discord выключен. */
+		public String token = "";
+		public Channels channels = new Channels();
+		public Status status = new Status();
+
+		public static final class Channels {
+			/** Старт/стоп сервера, вход/выход, смерти, достижения. */
+			public String events = "";
+			/** Игровой чат в обе стороны. */
+			public String chat = "";
+			/** Вопросы к ИИ и ответы; пусто — вопросы принимаются в канале chat (по упоминанию бота или !ai). */
+			public String ai = "";
+			/** Редактируемое сообщение со статусом сервера; пусто — не вести. */
+			public String status = "";
+		}
+
+		public boolean enabled() {
+			return token != null && !token.isBlank();
+		}
 	}
 
 	public static final class Llm {
@@ -95,6 +124,24 @@ public final class BridgeConfig {
 		public boolean death = true;
 		public boolean advancement = true;
 		public boolean chat = true;
+
+		/** Публиковать ли событие этого вида (см. ServerEvent.kind). */
+		public boolean allows(String kind) {
+			switch (kind) {
+				case "server_started", "server_stopping":
+					return server;
+				case "join", "leave":
+					return joinLeave;
+				case "death":
+					return death;
+				case "advancement":
+					return advancement;
+				case "chat":
+					return chat;
+				default:
+					return false;
+			}
+		}
 	}
 
 	public static BridgeConfig loadOrCreate(Path path) throws IOException {
@@ -117,6 +164,15 @@ public final class BridgeConfig {
 		}
 		if (config.telegram.status == null) {
 			config.telegram.status = new Status();
+		}
+		if (config.discord == null) {
+			config.discord = new Discord();
+		}
+		if (config.discord.channels == null) {
+			config.discord.channels = new Discord.Channels();
+		}
+		if (config.discord.status == null) {
+			config.discord.status = new Status();
 		}
 		if (config.llm == null) {
 			config.llm = new Llm();

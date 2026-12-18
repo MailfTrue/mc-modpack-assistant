@@ -82,4 +82,26 @@ class BridgeConfigTest {
 		config.llm.apiKey = " sk-from-config ";
 		assertEquals("sk-from-config", config.llm.resolveApiKey());
 	}
+
+	@Test
+	void discordSectionCreatedAndFilled(@TempDir Path dir) throws Exception {
+		Path path = dir.resolve("modpack-bridge.json");
+		BridgeConfig fresh = BridgeConfig.loadOrCreate(path);
+		assertFalse(fresh.discord.enabled());
+		String text = Files.readString(path);
+		assertTrue(text.contains("\"discord\""));
+		assertTrue(text.contains("\"channels\""));
+		assertTrue(text.contains("\"ai\": \"\""));
+		Files.writeString(path, "{\"discord\": {\"token\": \"t.o.ken\", \"channels\": {\"events\": \"123\"}}}", StandardCharsets.UTF_8);
+		BridgeConfig config = BridgeConfig.loadOrCreate(path);
+		assertTrue(config.discord.enabled());
+		assertEquals("123", config.discord.channels.events);
+		assertEquals("", config.discord.channels.chat);
+		assertTrue(config.discord.status.pinned);
+		assertTrue(Files.readString(path).contains("\"status\": \"\""), "пустые каналы дописываются в файл");
+		assertTrue(config.events.allows("join"));
+		config.events.joinLeave = false;
+		assertFalse(config.events.allows("leave"));
+		assertFalse(config.events.allows("whatever"));
+	}
 }

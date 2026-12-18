@@ -14,10 +14,16 @@ import dev.modpack.bridge.llm.LlmProvider;
 import dev.modpack.bridge.llm.LlmTool;
 import dev.modpack.bridge.llm.PackInfo;
 import dev.modpack.bridge.llm.Prompts;
-import dev.modpack.bridge.telegram.Events;
-import dev.modpack.bridge.telegram.StatusBoard;
+import dev.modpack.bridge.discord.DiscordApi;
+import dev.modpack.bridge.discord.DiscordBot;
+import dev.modpack.bridge.discord.DiscordGateway;
+import dev.modpack.bridge.discord.DiscordStatus;
+import dev.modpack.bridge.notify.Notifier;
+import dev.modpack.bridge.notify.Notifiers;
+import dev.modpack.bridge.notify.ServerEvent;
 import dev.modpack.bridge.telegram.TelegramApi;
 import dev.modpack.bridge.telegram.TelegramBot;
+import dev.modpack.bridge.telegram.TelegramStatus;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -26,12 +32,15 @@ import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import com.mojang.brigadier.CommandDispatcher;
 import net.minecraft.advancements.Advancement;
 import net.minecraft.advancements.DisplayInfo;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.damagesource.DamageSource;
@@ -42,8 +51,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Серверный мод: ИИ-помощник (/ai в игре, Claude API напрямую), Telegram-бот (вопросы, события сервера,
- * мост чата) и индекс знаний о сборке — всё в одном jar, без внешних сервисов. Клиентам ставить не нужно.
+ * Серверный мод: ИИ-помощник (/ai в игре, Claude API напрямую), боты Telegram и Discord (вопросы, события
+ * сервера, мост чата) и индекс знаний о сборке — всё в одном jar, без внешних сервисов. Клиентам ставить не нужно.
  *
  * <p>Общее ядро для Fabric и Forge: модули загрузчиков (FabricBridge, ForgeBridge) вызывают {@link #init} на выделенном
  * сервере, а потом передают сюда события сервера через методы on*.
@@ -56,8 +65,8 @@ public final class ModpackBridge {
 	private static GameAi gameAi;
 	private static Assistant assistant;
 	private static KnowledgeIndex knowledge;
-	private static TelegramBot telegram;
-	private static StatusBoard status;
+	/** Каналы уведомлений (Telegram, Discord); пустой список — боты выключены. */
+	private static Notifiers notifiers;
 	private static volatile Prompts prompts;
 	private static volatile MinecraftServer server;
 	private static Path serverDir;
@@ -89,34 +98,68 @@ public final class ModpackBridge {
 		LiveServer live = new ServerLive();
 
 		assistant = buildAssistant(live);
+		List<Notifier> bots = new ArrayList<>();
 		if (!config.telegram.token.isBlank()) {
-			TelegramApi api = new TelegramApi(config.telegram.token.strip());
-			TelegramBot.Settings settings = new TelegramBot.Settings(new HashSet<>(config.telegram.allowedChatIds),
-					config.telegram.eventsChat(), config.llm.questionsPerUserPerDay, config.llm.packName);
-			telegram = new TelegramBot(api, assistant, () -> prompts.telegram(), settings, live, (from, text) -> {
-				MinecraftServer s = server;
-				if (s != null && !text.isBlank()) {
-					s.execute(() -> s.getPlayerList().broadcastSystemMessage(GameText.telegram(from, text), false));
-				}
-			});
-			if (settings.eventsChatId() != null && config.telegram.status.pinned) {
-				status = new StatusBoard(api, settings.eventsChatId(), serverDir, config.llm.packName,
-						config.telegram.status.address, config.telegram.status.panelUrl, live);
-			}
+			bots.add(buildTelegram(live));
 		} else {
 			LOG.info("telegram: токен не задан — бот выключен");
 		}
+		if (config.discord.enabled()) {
+			bots.add(buildDiscord(live));
+		} else {
+			LOG.info("discord: токен не задан — бот выключен");
+		}
+		notifiers = new Notifiers(bots, config.events);
 
 		GameQuestions questions = assistant == null ? null : new GameQuestions(
 				(q, system, session) -> assistant.ask(q, system, List.of(), session),
 				() -> prompts.game(),
 				new DailyLimit(config.llm.questionsPerUserPerDay),
-				telegram == null ? null : (player, q, answer, session) -> telegram.mirrorGameQuestion(player, q, answer, session));
+				notifiers.isEmpty() ? null : notifiers::mirrorGameQuestion);
 		gameAi = new GameAi(questions, assistant == null ? Runnable::run : assistant.executor(), knowledge);
-		LOG.info("Modpack Bridge {} ({}) started: ИИ {}, Telegram {}", version, loader.name(),
-				assistant == null ? "выключен (нет llm.apiKey)" : assistant.model(),
-				telegram == null ? "выключен" : "включён");
+		LOG.info("Modpack Bridge {} ({}) started: ИИ {}, боты: {}", version, loader.name(),
+				assistant == null ? "выключен (нет llm.apiKey)" : assistant.model(), notifiers.describe());
 		return true;
+	}
+
+	private static TelegramBot buildTelegram(LiveServer live) {
+		TelegramApi api = new TelegramApi(config.telegram.token.strip());
+		TelegramBot.Settings settings = new TelegramBot.Settings(new HashSet<>(config.telegram.allowedChatIds),
+				config.telegram.eventsChat(), config.llm.questionsPerUserPerDay, config.llm.packName);
+		TelegramBot bot = new TelegramBot(api, assistant, () -> prompts.telegram(), settings, live,
+				relay(GameText::telegram));
+		if (settings.eventsChatId() != null && config.telegram.status.pinned) {
+			bot.withStatus(TelegramStatus.board(api, settings.eventsChatId(), serverDir, config.llm.packName,
+					config.telegram.status.address, config.telegram.status.panelUrl, live));
+		}
+		return bot;
+	}
+
+	private static DiscordBot buildDiscord(LiveServer live) {
+		String token = config.discord.token.strip();
+		DiscordApi api = new DiscordApi(token);
+		DiscordBot.Channels channels = DiscordBot.Channels.of(config.discord.channels);
+		if (channels.isEmpty()) {
+			LOG.warn("discord: ни один канал не задан (discord.channels) — бот подключится, но писать ему некуда");
+		}
+		DiscordBot bot = new DiscordBot(api, token, new DiscordGateway.JdkConnector(), assistant, () -> prompts.discord(),
+				new DiscordBot.Settings(channels, config.llm.questionsPerUserPerDay, config.llm.packName), live,
+				relay(GameText::discord));
+		if (!channels.status().isEmpty()) {
+			bot.withStatus(DiscordStatus.board(api, channels.status(), config.discord.status.pinned, serverDir,
+					config.llm.packName, config.discord.status.address, config.discord.status.panelUrl, live));
+		}
+		return bot;
+	}
+
+	/** Сообщение из мессенджера → всем игрокам в чат (в серверном потоке). */
+	private static BiConsumer<String, String> relay(BiFunction<String, String, Component> format) {
+		return (from, text) -> {
+			MinecraftServer s = server;
+			if (s != null && !text.isBlank()) {
+				s.execute(() -> s.getPlayerList().broadcastSystemMessage(format.apply(from, text), false));
+			}
+		};
 	}
 
 	/** null — ключа нет: /ai и бот отвечают, что ИИ не настроен. Ключ в логи не попадает. */
@@ -155,24 +198,14 @@ public final class ModpackBridge {
 		}
 		server = s;
 		gameAi.setServer(s);
-		if (telegram != null) {
-			telegram.start();
-		}
-		if (status != null) {
-			background("modpack-bridge-status-start", () -> status.start());
-		}
+		notifiers.start();
 	}
 
 	public static void onServerStarted(MinecraftServer s) {
 		if (config == null) {
 			return;
 		}
-		if (config.events.server) {
-			notify(Events.Event.of("server_started"));
-		}
-		if (status != null) {
-			status.onEvent("server_started");
-		}
+		notifiers.publish(ServerEvent.of("server_started"));
 		if (config.export) {
 			exportData(s);
 		} else {
@@ -191,12 +224,7 @@ public final class ModpackBridge {
 		if (config == null) {
 			return;
 		}
-		if (config.events.server) {
-			notify(Events.Event.of("server_stopping"));
-		}
-		if (status != null) {
-			status.onEvent("server_stopping");
-		}
+		notifiers.publish(ServerEvent.of("server_stopping"));
 	}
 
 	public static void onServerStopped(MinecraftServer s) {
@@ -209,29 +237,19 @@ public final class ModpackBridge {
 		if (config == null) {
 			return;
 		}
-		if (config.events.joinLeave) {
-			notify(Events.Event.player("join", player.getGameProfile().getName()));
-		}
-		if (status != null) {
-			status.onEvent("join");
-		}
+		notifiers.publish(ServerEvent.player("join", player.getGameProfile().getName()));
 	}
 
 	public static void onPlayerLeave(ServerPlayer player) {
 		if (config == null) {
 			return;
 		}
-		if (config.events.joinLeave) {
-			notify(Events.Event.player("leave", player.getGameProfile().getName()));
-		}
-		if (status != null) {
-			status.onEvent("leave");
-		}
+		notifiers.publish(ServerEvent.player("leave", player.getGameProfile().getName()));
 	}
 
 	public static void onDeath(LivingEntity entity, DamageSource source) {
 		if (config != null && config.events.death && entity instanceof ServerPlayer player) {
-			notify(Events.Event.death(player.getGameProfile().getName(),
+			notifiers.publish(ServerEvent.death(player.getGameProfile().getName(),
 					source.getLocalizedDeathMessage(player).getString()));
 		}
 	}
@@ -239,7 +257,7 @@ public final class ModpackBridge {
 	/** Сообщение игрока в общий чат (текст уже без форматирования). */
 	public static void onChat(ServerPlayer sender, String text) {
 		if (config != null && config.events.chat) {
-			notify(Events.Event.chat(sender.getGameProfile().getName(), text));
+			notifiers.publish(ServerEvent.chat(sender.getGameProfile().getName(), text));
 		}
 	}
 
@@ -256,7 +274,7 @@ public final class ModpackBridge {
 				|| !player.level().getGameRules().getBoolean(GameRules.RULE_ANNOUNCE_ADVANCEMENTS)) {
 			return;
 		}
-		notify(Events.Event.advancement(player.getGameProfile().getName(), display.getTitle().getString(),
+		notifiers.publish(ServerEvent.advancement(player.getGameProfile().getName(), display.getTitle().getString(),
 				display.getDescription().getString(), display.getFrame().getName()));
 	}
 
@@ -268,17 +286,6 @@ public final class ModpackBridge {
 	/** Сущность загружается в мир. true — это остаток подсветки с прошлого запуска: загрузчик должен её убрать. */
 	public static boolean isLeftoverEntity(Entity entity) {
 		return Highlighter.isLeftover(entity);
-	}
-
-	private static void notify(Events.Event event) {
-		if (telegram == null) {
-			return;
-		}
-		String text = Events.format(event);
-		if (text != null) {
-			// События сервера — со звуком; ответы бота — без.
-			telegram.notify(text, false);
-		}
 	}
 
 	/** Выгрузка предметов и рецептов для ИИ в <сервер>/modpack-bridge/export (см. DataExport), затем индекс. */
@@ -315,19 +322,7 @@ public final class ModpackBridge {
 	}
 
 	private static void shutdown() {
-		if (status != null) {
-			Thread t = new Thread(() -> status.stop(true), "modpack-bridge-status-stop");
-			t.setDaemon(true);
-			t.start();
-			try {
-				t.join(5000);
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-			}
-		}
-		if (telegram != null) {
-			telegram.stop();
-		}
+		notifiers.stop();
 		if (assistant != null) {
 			assistant.close();
 		}

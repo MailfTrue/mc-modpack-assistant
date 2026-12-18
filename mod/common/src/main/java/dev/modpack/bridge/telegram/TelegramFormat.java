@@ -1,5 +1,7 @@
 package dev.modpack.bridge.telegram;
 
+import dev.modpack.bridge.notify.Markup;
+import dev.modpack.bridge.notify.TextSplit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -11,8 +13,29 @@ public final class TelegramFormat {
 	public static final int TELEGRAM_LIMIT = 4096;
 	/** Запас под теги, которые добавляются при конвертации. */
 	public static final int CHUNK_SOURCE_LIMIT = 3500;
+	/** HTML-разметка Telegram для общих текстов (события, статус). */
+	public static final Markup MARKUP = new Markup() {
+		@Override
+		public String escape(String text) {
+			return TelegramFormat.escape(text);
+		}
 
-	private static final Pattern FENCE = Pattern.compile("^```");
+		@Override
+		public String bold(String escaped) {
+			return "<b>" + escaped + "</b>";
+		}
+
+		@Override
+		public String italic(String escaped) {
+			return "<i>" + escaped + "</i>";
+		}
+
+		@Override
+		public String code(String escaped) {
+			return "<code>" + escaped + "</code>";
+		}
+	};
+
 	private static final Pattern ITEM = Pattern.compile("\\[\\[#?([a-z0-9_.-]+):([a-z0-9_./-]+)\\]\\]");
 	private static final Pattern CODE_BLOCK = Pattern.compile("```[^\\n`]*\\n?(.*?)```", Pattern.DOTALL);
 	private static final Pattern INLINE_CODE = Pattern.compile("`([^`\\n]+)`");
@@ -49,9 +72,7 @@ public final class TelegramFormat {
 		Matcher items = ITEM.matcher(markdown);
 		StringBuilder sb = new StringBuilder();
 		while (items.find()) {
-			String path = items.group(2);
-			String last = path.substring(path.lastIndexOf('/') + 1);
-			items.appendReplacement(sb, Matcher.quoteReplacement(titleCase(last.replace('_', ' '))));
+			items.appendReplacement(sb, Matcher.quoteReplacement(TextSplit.itemName(items.group(2))));
 		}
 		items.appendTail(sb);
 		markdown = sb.toString().strip();
@@ -59,7 +80,7 @@ public final class TelegramFormat {
 		Matcher code = CODE_BLOCK.matcher(markdown);
 		sb = new StringBuilder();
 		while (code.find()) {
-			blocks.add("<pre>" + escape(stripTrailing(code.group(1))) + "</pre>");
+			blocks.add("<pre>" + escape(TextSplit.stripTrailing(code.group(1))) + "</pre>");
 			code.appendReplacement(sb, Matcher.quoteReplacement("\u0000B" + (blocks.size() - 1) + "\u0000"));
 		}
 		code.appendTail(sb);
@@ -136,54 +157,9 @@ public final class TelegramFormat {
 		return sb.toString();
 	}
 
-	/** Режет по абзацам и строкам, не разрывая блоки кода (кроме слишком длинных). */
+	/** Режет по абзацам и строкам, не разрывая блоки кода (кроме слишком длинных). См. {@link TextSplit}. */
 	public static List<String> splitMarkdown(String markdown, int limit) {
-		List<String> pieces = new ArrayList<>();
-		List<String> current = new ArrayList<>();
-		int[] size = {0};
-		boolean[] inCode = {false};
-		String[] fence = {"```"};
-
-		Runnable flush = () -> {
-			if (!current.isEmpty()) {
-				String chunk = String.join("\n", current);
-				if (inCode[0]) {
-					chunk += "\n```";
-				}
-				if (!chunk.isBlank()) {
-					pieces.add(stripNewlines(chunk));
-				}
-				current.clear();
-				size[0] = 0;
-			}
-		};
-
-		for (String line : markdown.strip().split("\n", -1)) {
-			while (line.length() > limit) {
-				flush.run();
-				pieces.add(line.substring(0, limit));
-				line = line.substring(limit);
-			}
-			if (size[0] + line.length() + 1 > limit) {
-				boolean reopen = inCode[0];
-				flush.run();
-				if (reopen) {
-					current.add(fence[0]);
-					size[0] = fence[0].length() + 1;
-				}
-			}
-			if (FENCE.matcher(line.strip()).find()) {
-				if (!inCode[0]) {
-					fence[0] = line.strip();
-				}
-				inCode[0] = !inCode[0];
-			}
-			current.add(line);
-			size[0] += line.length() + 1;
-		}
-		inCode[0] = false;
-		flush.run();
-		return pieces;
+		return TextSplit.splitMarkdown(markdown, limit);
 	}
 
 	public static List<String> splitMarkdown(String markdown) {
@@ -230,35 +206,7 @@ public final class TelegramFormat {
 
 	/** Простой текст на куски не длиннее limit — по строкам, длинные строки — жёстко. */
 	public static List<String> splitPlain(String text, int limit) {
-		List<String> pieces = new ArrayList<>();
-		String current = "";
-		for (String line : text.split("\n", -1)) {
-			while (line.length() > limit) {
-				if (!current.isEmpty()) {
-					pieces.add(current);
-					current = "";
-				}
-				pieces.add(line.substring(0, limit));
-				line = line.substring(limit);
-			}
-			String candidate = current.isEmpty() ? line : current + "\n" + line;
-			if (candidate.length() > limit) {
-				pieces.add(current);
-				current = line;
-			} else {
-				current = candidate;
-			}
-		}
-		if (!current.isBlank()) {
-			pieces.add(current);
-		}
-		List<String> out = new ArrayList<>();
-		for (String p : pieces) {
-			if (!p.isBlank()) {
-				out.add(p);
-			}
-		}
-		return out;
+		return TextSplit.splitPlain(text, limit);
 	}
 
 	public static List<String> splitPlain(String text) {
@@ -271,41 +219,8 @@ public final class TelegramFormat {
 				.replace("&#x27;", "'").replace("&amp;", "&");
 	}
 
-	/** Как str.title() в Python: первая буква каждого слова заглавная, остальные строчные. */
 	static String titleCase(String text) {
-		StringBuilder sb = new StringBuilder();
-		boolean start = true;
-		for (int i = 0; i < text.length(); i++) {
-			char c = text.charAt(i);
-			if (Character.isLetter(c)) {
-				sb.append(start ? Character.toUpperCase(c) : Character.toLowerCase(c));
-				start = false;
-			} else {
-				sb.append(c);
-				start = true;
-			}
-		}
-		return sb.toString();
-	}
-
-	private static String stripTrailing(String s) {
-		int end = s.length();
-		while (end > 0 && Character.isWhitespace(s.charAt(end - 1))) {
-			end--;
-		}
-		return s.substring(0, end);
-	}
-
-	private static String stripNewlines(String s) {
-		int start = 0;
-		int end = s.length();
-		while (start < end && s.charAt(start) == '\n') {
-			start++;
-		}
-		while (end > start && s.charAt(end - 1) == '\n') {
-			end--;
-		}
-		return s.substring(start, end);
+		return TextSplit.titleCase(text);
 	}
 
 	static String lower(String s) {

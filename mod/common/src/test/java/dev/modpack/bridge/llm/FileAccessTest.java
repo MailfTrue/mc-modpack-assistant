@@ -43,7 +43,8 @@ class FileAccessTest {
 	void denied() {
 		for (String path : List.of("../secret.txt", "C:/Users/1/.claude/.credentials.json", "/etc/passwd",
 				"server.properties", "config/modpack-bridge.json", "config/../server.properties", "brain/.env",
-				"modpack-bridge/export/recipes.json", "modpack-bridge", "C:/Windows", "..")) {
+				"modpack-bridge/export/recipes.json", "modpack-bridge", "modpack-bridge/status-message-discord.json",
+				"C:/Windows", "..")) {
 			assertNotNull(access.check(path), path);
 		}
 		for (String pattern : List.of("../**", "../../**/*.json", "C:/Users/**", "*.properties", "server.*",

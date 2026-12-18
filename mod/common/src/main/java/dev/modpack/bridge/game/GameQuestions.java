@@ -13,7 +13,7 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
- * Вопросы /ai из игры: контекст игрока → LLM → короткий ответ в игровой чат (+ копия в Telegram).
+ * Вопросы /ai из игры: контекст игрока → LLM → короткий ответ в игровой чат (+ копия в Telegram и Discord).
  * Чистая логика без Minecraft: вызывается в рабочем потоке, ответ отдаёт через callback.
  */
 public final class GameQuestions {
@@ -21,9 +21,9 @@ public final class GameQuestions {
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
 	/** Повторный /ai в течение этого времени продолжает разговор игрока. */
 	public static final long SESSION_TTL_MS = 15 * 60 * 1000L;
-	/** Сколько ответов помнить для кнопки «уточнить» (/ai re <id>) и reply из Telegram. */
+	/** Сколько ответов помнить для кнопки «уточнить» (/ai re <id>) и reply из мессенджера. */
 	public static final int MAX_ANSWERS = 2000;
-	/** Длинные ответы мод показывает книгой (до ~100 страниц); сверх этого обрезаем — полный текст в Telegram. */
+	/** Длинные ответы мод показывает книгой (до ~100 страниц); сверх этого обрезаем — полный текст у бота в мессенджере. */
 	public static final int GAME_MAX_CHARS = 12000;
 
 	/** Блокирующий вопрос к модели (Assistant или заглушка в тестах). */
@@ -31,7 +31,7 @@ public final class GameQuestions {
 		LlmAnswer ask(String question, String systemPrompt, String sessionId);
 	}
 
-	/** Копия в Telegram: (игрок, вопрос, ответ, id сессии LLM); reply на неё продолжит этот разговор. */
+	/** Копия в мессенджеры (Telegram, Discord): (игрок, вопрос, ответ, id сессии LLM); reply на неё продолжит этот разговор. */
 	public interface Mirror {
 		void mirror(String player, String question, String answer, String sessionId);
 	}
@@ -62,7 +62,7 @@ public final class GameQuestions {
 		this.mirror = mirror;
 	}
 
-	/** Длинный ответ залил бы весь игровой чат: обрезаем по границе абзаца/строки, полный — в Telegram. */
+	/** Длинный ответ залил бы весь игровой чат: обрезаем по границе абзаца/строки, полный — у бота в мессенджере. */
 	public static String clipForGame(String text, boolean mirrored, int limit) {
 		if (text.length() <= limit) {
 			return text;
@@ -75,7 +75,7 @@ public final class GameQuestions {
 				break;
 			}
 		}
-		String tail = mirrored ? "полный ответ — в Telegram" : "спроси подробнее отдельным вопросом";
+		String tail = mirrored ? "полный ответ — у бота в Telegram/Discord" : "спроси подробнее отдельным вопросом";
 		return cut.stripTrailing() + "\n…(" + tail + ")";
 	}
 

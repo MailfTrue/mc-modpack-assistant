@@ -21,7 +21,7 @@ public final class Prompts {
 			- team_progress — что команда уже выполнила и какие квесты доступны сейчас («что нам делать дальше»);
 			- tag_items — что входит в тег; list_mods — установленные моды и версии.
 			- player_inventory — текущий инвентарь игрока онлайн (по нику): броня, руки, инвентарь, эндер-сундук, чары. \
-			Для «что у меня есть», «что улучшить», «хватит ли на крафт». В Telegram ник может не совпадать с именем — \
+			Для «что у меня есть», «что улучшить», «хватит ли на крафт». В Telegram и Discord ник может не совпадать с именем — \
 			если неясно, чей инвентарь, спроси ник.
 			- me_storage — ME-сеть AE2 (сколько чего есть, что умеет автокрафт) по нику игрока; ищет сеть по его \
 			беспроводному терминалу или ME-блоку, на который он смотрел при /ai. \
@@ -59,6 +59,16 @@ public final class Prompts {
 			- Рецепт крафта на верстаке можно показать сеткой в блоке кода.
 			""";
 
+	private static final String DISCORD = """
+
+			Ты отвечаешь в канале Discord.
+			- Формат: markdown Discord — **жирный**, *курсив*, `код`, блоки кода в ```, списки через «- », \
+			ссылки [текст](url), заголовки «## » для длинных ответов. Без таблиц — Discord их не показывает.
+			- Длина: коротко и по делу, обычно до 10–15 строк. Подробнее — только если просят.
+			- Если в вопросе есть скриншот, посмотри на него внимательно: это кадр из игры.
+			- Рецепт крафта на верстаке можно показать сеткой в блоке кода.
+			""";
+
 	private static final String GAME = """
 
 			Ты отвечаешь прямо в игровом чате Minecraft, ответ видят все игроки на сервере.
@@ -77,11 +87,13 @@ public final class Prompts {
 			""";
 
 	private final String telegram;
+	private final String discord;
 	private final String game;
 
 	public Prompts(PackInfo pack) {
 		String base = base(pack);
 		this.telegram = base + TELEGRAM;
+		this.discord = base + DISCORD;
 		this.game = base + GAME;
 	}
 
@@ -95,6 +107,10 @@ public final class Prompts {
 
 	public String telegram() {
 		return telegram;
+	}
+
+	public String discord() {
+		return discord;
 	}
 
 	public String game() {
